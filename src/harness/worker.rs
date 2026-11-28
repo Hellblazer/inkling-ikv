@@ -2685,9 +2685,12 @@ mod gpu_failure_tests {
         assert!(matches!(evs[0], WorkerEvent::Error(_)) && fg.gpu_failed);
     }
 
-    /// No TUI path (everything in this file's production code, which is only reached from the worker thread) may call an
-    /// engine wait or a pool step that aborts on a Metal failure: `fatal()` skips the terminal restore. The batch commands
-    /// live in other files and keep the aborting calls.
+    /// Scope: the production code of this file (worker.rs, only reached from the worker thread) may not call an engine wait
+    /// or a pool step that aborts on a Metal failure: `fatal()` skips the terminal restore. It does not read the ikv.rs
+    /// helpers the worker calls (`ikv_zero_cs_slots_is_checked` covers the one pool call there that has a checked variant),
+    /// and the batch commands live in other files and keep the aborting calls. Known remaining abort:
+    /// `Kv256kPool::append_fp16_kv_from_engine` (ikv.rs stitch helpers) has no checked variant yet (bead xf53), so it is not
+    /// banned here.
     #[test]
     fn worker_has_no_aborting_engine_or_pool_calls() {
         let src = prod_src();
@@ -2715,6 +2718,18 @@ mod gpu_failure_tests {
         }
     }
 
+    /// The sparse `.ikv` slice stitch is reached only from the TUI worker (`fg_stitch_ikv_slice`), so its CS-slot zeroing
+    /// must be the checked call, with the failure reported as `touched` (the slice is already appended by then).
+    #[test]
+    fn ikv_zero_cs_slots_is_checked() {
+        let ikv = include_str!("../ikv.rs");
+        let ikv = &ikv[..ikv.find("#[cfg(test)]").expect("test module")];
+        assert!(!ikv.contains(".zero_cs_slots("), "ikv.rs calls the aborting zero_cs_slots");
+        let f = between(ikv, "pub fn stitch_ikv_slice_kv256k(", "// ====");
+        let stmt = between(f, "zero_cs_slots_checked(", ";");
+        assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
+    }
+
     /// The helper every dense wait goes through waits the final buffer and the `--kv-disk` intermediates with one checking
     /// call; it must not go back to `wait_check` followed by the aborting `wait_step`.
     #[test]
@@ -2732,9 +2747,9 @@ mod gpu_failure_tests {
         let src = prod_src();
         let f = between(src, "fn ensure_system_initialized(", "/// Mount an `.ikv` cartridge");
         for call in ["calibrate_dc_mean_from_engine_checked(", "load_session_from_engine_checked("] {
-            let at = f.find(call).unwrap_or_else(|| panic!("missing {call}"));
-            let tail = &f[at..(at + 300).min(f.len())];
-            assert!(tail.contains("fg_gpu_failure("), "{call} Err must latch: {tail}");
+            // Each call's own statement (up to its `;`), which holds its `map_err` closure and nothing of the next call.
+            let stmt = between(f, call, ";");
+            assert!(stmt.contains(".map_err(|m| fg_gpu_failure(fg,"), "{call} Err must latch: {stmt}");
         }
     }
 
@@ -2756,7 +2771,8 @@ mod gpu_failure_tests {
         let src = prod_src();
         let c = between(src, "WorkerCmd::ClearSession =>", "WorkerCmd::MountFile");
         let r = c.find("sb.pool.reset_session(&mut sb.sess)").expect("ClearSession resets the sparse session");
-        assert!(r < c.find("fg.clear(&eng)").expect("clear"), "{c}");
+        let dc = c.find("sb.pool.clear_dc_mean()").expect("ClearSession drops the DC mean");
+        assert!(r < dc && dc < c.find("fg.clear(&eng)").expect("clear"), "{c}");
         let d = between(src, "if let Some(mut sb) = sparse.take()", "let new_ctx = eng.max_ctx;");
         assert!(d.find("reset_session(&mut sb.sess)").expect("dense switch resets") < d.find("fg.clear(&eng)").expect("clear"), "{d}");
         let sparse_on = between(src, "} else if want_sparse {", "} else {\n                        if let Some(mut sb)");
