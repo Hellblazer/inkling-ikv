@@ -565,9 +565,15 @@ fn fg_gpu_failure(fg: &mut FgState, what: &str, msg: &str) -> String {
 /// The advice a latched failure ends with.
 const CLEAR_ADVICE: &str = "The context is no longer reliable; run /clear.";
 
-/// `msg` with the `/clear` advice appended, unless it already says to `/clear`.
+/// True when `msg` already carries the advice. Every advice the worker emits (`gpu_failure`, `CLEAR_ADVICE`, the stitch
+/// seam message, the window-full text) says "run /clear"; a bare "/clear" does not count, since a file name can contain it.
+fn has_clear_advice(msg: &str) -> bool {
+    msg.contains("run /clear")
+}
+
+/// `msg` with the `/clear` advice appended, unless it already carries it.
 fn with_clear_advice(msg: String) -> String {
-    if msg.contains("/clear") {
+    if has_clear_advice(&msg) {
         msg
     } else {
         format!("{msg}. {CLEAR_ADVICE}")
@@ -1787,6 +1793,8 @@ fn run_worker_thread(
                     }
 
                     let mut failed = false;
+                    // The last error sent for a failed item, so a latch that follows adds the advice only if it lacks it.
+                    let mut last_err = String::new();
                     for item in items {
                         match item {
                             ToolResultItem::Text { tool, target: _, body } => {
@@ -1817,6 +1825,7 @@ fn run_worker_thread(
                                     false,
                                     temp,
                                 ) {
+                                    last_err.clone_from(&e);
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
                                     break;
@@ -1836,6 +1845,7 @@ fn run_worker_thread(
                                     Err(e) => {
                                         if fg.gpu_failed {
                                             // the stitch may have written live state: no fallback text on top of it
+                                            last_err.clone_from(&e);
                                             let _ = evt_tx.send(WorkerEvent::Error(e));
                                             failed = true;
                                             break;
@@ -2037,6 +2047,7 @@ fn run_worker_thread(
                                                         false,
                                                         temp,
                                                     ) {
+                                                        last_err.clone_from(&e);
                                                         let _ = evt_tx.send(WorkerEvent::Error(e));
                                                         failed = true;
                                                         break;
@@ -2075,6 +2086,7 @@ fn run_worker_thread(
                                                             || e.contains("exceed")
                                                             || e.contains("context window full")
                                                         {
+                                                            last_err.clone_from(&e);
                                                             let _ =
                                                                 evt_tx.send(WorkerEvent::Error(e));
                                                             failed = true;
@@ -2104,8 +2116,8 @@ fn run_worker_thread(
                         }
                     }
                     if failed {
-                        // The error was sent where it happened; if this abandon latches, it carried no `/clear` advice.
-                        if fg.abandon_turn(mark) {
+                        // The error was sent where it happened; if this abandon latches and it carried no advice, add it.
+                        if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {
                             let _ = evt_tx.send(WorkerEvent::Error(CLEAR_ADVICE.to_string()));
                         }
                         continue;
@@ -2459,6 +2471,11 @@ mod gpu_failure_tests {
         &s[..s.find("#[cfg(test)]").expect("test module")]
     }
 
+    /// `src` with each line's `//` comment cut off.
+    fn code(src: &str) -> String {
+        src.lines().map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n")
+    }
+
     /// Text of `src` from the first `from` to the next `to` after it.
     fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
         let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
@@ -2654,29 +2671,36 @@ mod gpu_failure_tests {
         assert!(chain.contains("tokens[t_start..t_end]"));
         let arm = between(src, "match fg_stitch_ikv_slice(", "// Graceful fallback");
         assert!(arm.contains("if fg.gpu_failed"), "{arm}");
-        // Each turn command abandons at its own sites (seven in all), so one command cannot make up for another.
-        let drain = &src[src.find("WorkerCmd::SetEffort(new_eff) =>").expect("SetEffort arm")..];
+        // Each turn command abandons at its own sites (seven in all), so one command cannot make up for another. The
+        // checks read the code with line comments removed, so a comment that quotes a call does not satisfy them.
+        let drain = code(&src[src.find("WorkerCmd::SetEffort(new_eff) =>").expect("SetEffort arm")..]);
+        let drain = drain.as_str();
         let effort = between(drain, "WorkerCmd::SetEffort(new_eff) =>", "WorkerCmd::SetTemp(");
         assert_eq!(effort.matches("fg.abandon_turn_err(mark, e)").count(), 1, "SetEffort prefill failure");
         let mount = between(drain, "WorkerCmd::ClearSession =>", "WorkerCmd::UserMessage { text } =>");
         assert_eq!(mount.matches("fg.abandon_turn_err(mark, e)").count(), 3, "MountFile");
-        for (what, from) in [
-            ("head prefill failure", "&open,"),
-            ("close prefill failure", "&close,"),
-            ("stitch failure", "// the head is already in"),
+        let stitch = &mount[mount.find("match fg_stitch_ikv(").expect("MountFile stitch")..];
+        for (what, site) in [
+            ("head prefill failure", between(mount, "&open,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
+            ("close prefill failure", between(mount, "&close,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
+            ("stitch failure", between(stitch, "Err(e) => {", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
         ] {
-            let site = between(mount, from, "let _ = evt_tx.send(WorkerEvent::Error(e));");
             assert!(site.contains("fg.abandon_turn_err(mark, e)"), "MountFile {what}: {site}");
         }
         let user = between(drain, "WorkerCmd::UserMessage { text } =>", "WorkerCmd::ToolResultsBatch { items } =>");
         assert_eq!(user.matches("fg.abandon_turn_err(mark, e)").count(), 1, "UserMessage prefill failure");
         let batch = between(drain, "WorkerCmd::ToolResultsBatch { items } =>", "if handled_cmd {");
         assert_eq!(batch.matches("fg.abandon_turn_err(mark, e)").count(), 1, "ToolResultsBatch final prefill failure");
-        let failed = between(batch, "if failed {", "continue;");
-        assert!(
-            failed.contains("if fg.abandon_turn(mark) {") && failed.contains("CLEAR_ADVICE"),
-            "ToolResultsBatch failed item: {failed}"
-        );
+        // The failed-item block is the last `if failed {` (the inner one only breaks out of the item loop). It sends the
+        // advice once, only when the abandon latched and the error already sent for the item lacks it.
+        let failed = &batch[batch.rfind("if failed {").expect("failed block")..];
+        let failed = between(failed, "if failed {", "continue;");
+        assert!(failed.contains("if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {"), "{failed}");
+        assert_eq!(failed.matches("WorkerEvent::Error(CLEAR_ADVICE.to_string())").count(), 1, "{failed}");
+        assert_eq!(batch.matches("CLEAR_ADVICE").count(), 1, "the batch sends the advice in one place");
+        // every item failure records its error text before sending it
+        assert_eq!(batch.matches("failed = true;").count(), 4);
+        assert_eq!(batch.matches("last_err.clone_from(&e);").count(), 4);
         assert_eq!(src.matches("fg.abandon_turn_err(mark, e)").count(), 6);
         assert_eq!(src.matches("fg.abandon_turn(mark)").count(), 1);
     }
@@ -2694,6 +2718,27 @@ mod gpu_failure_tests {
         let said = gpu_failure("seam recompute", "boom");
         assert_eq!(fg_stitch_failure(&mut fg, touched(&said)), said);
         assert!(fg.gpu_failed);
+
+        // a file name that contains "/clear" is not advice: the advice is still appended, once
+        for name in ["src/clear.rs", "docs/clearing.md"] {
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            let m = fg_stitch_failure(&mut fg, touched(&format!("mounting {name} (9 tok) would exceed Kv256k ctx 8")));
+            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            let mark = fg.turn_mark();
+            fg.pos = 3;
+            let m = fg.abandon_turn_err(mark, format!("stitching {name} slice (9 tok) exceeds dense ctx 8"));
+            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
+        }
+        // every advice the worker emits is recognised as advice
+        for m in [
+            gpu_failure("prefill", "x"),
+            CLEAR_ADVICE.to_string(),
+            "context window full (9 / 8 tok); run /clear to reset session".to_string(),
+            "seam recompute stopped: x. The context is no longer reliable; run /clear.".to_string(),
+        ] {
+            assert!(has_clear_advice(&m), "{m}");
+        }
 
         // the turn moved the state: latch, advice appended
         let mut fg = FgState::new(4096, 0.5, 1.0);
