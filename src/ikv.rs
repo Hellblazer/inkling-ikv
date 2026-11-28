@@ -21,6 +21,7 @@
 //!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
 
 use inkling::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
+use inkling::metal::{fatal, CmdBuf, CmdBufWait};
 use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -1619,9 +1620,25 @@ fn collect_input_document(input_path: &str) -> Result<(String, String, usize, us
 // Prefill & Streaming `.ikv` Cartridge Compiler
 // =============================================================================
 
+/// Wait for `cb` and check its status. `abort`: a GPU failure ends the process (the command-line commands, where a failed
+/// buffer must never turn into a wrong result with exit 0). Not `abort`: it comes back as an `Err`, for the TUI worker,
+/// where `fatal()` would skip the terminal restore and could orphan a running tool process.
+fn wait_cb(cb: &CmdBuf, abort: bool) -> Result<(), String> {
+    if abort {
+        cb.wait_ok();
+        Ok(())
+    } else {
+        cb.wait_check()
+    }
+}
+
 pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
+    prefill_chunks_impl(eng, toks, p0, logits_end, true).unwrap_or_else(|m| fatal(&m));
+}
+
+fn prefill_chunks_impl(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool, abort: bool) -> Result<(), String> {
     if toks.is_empty() {
-        return;
+        return Ok(());
     }
     let chunk_sz = eng.chunk.min(4096);
     eng.ensure_batch(toks.len().min(chunk_sz));
@@ -1632,9 +1649,10 @@ pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: 
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0 + off, t, logits_end && (off + t == toks.len()), false);
         cb.commit();
-        cb.waitUntilCompleted();
+        wait_cb(&cb, abort)?;
         off += t;
     }
+    Ok(())
 }
 
 pub(crate) struct PackMetrics {
@@ -1685,8 +1703,38 @@ pub(crate) fn pack_tokens_to_ikv(
     kv_format: u32,
     prefix_conditioned: bool,
 ) -> Result<PackMetrics, String> {
+    pack_whole(eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, true)
+}
+
+/// `pack_tokens_to_ikv` for the TUI worker (`/mount` compiling in the foreground): a GPU failure is returned, not an abort.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_tokens_to_ikv_checked(
+    eng: &Engine,
+    tk: &Tokenizer,
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
+    prefix_conditioned: bool,
+) -> Result<PackMetrics, String> {
+    pack_whole(eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_whole(
+    eng: &Engine,
+    tk: &Tokenizer,
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
+    prefix_conditioned: bool,
+    abort: bool,
+) -> Result<PackMetrics, String> {
     static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
-    match pack_tokens_to_ikv_preemptible(
+    match pack_impl(
         eng,
         tk,
         file_toks,
@@ -1698,6 +1746,7 @@ pub(crate) fn pack_tokens_to_ikv(
         eng.chunk.min(4096),
         &NEVER_PREEMPT,
         |_, _| {},
+        abort,
     )? {
         PackOutcome::Done(m) => Ok(m),
         PackOutcome::Preempted => Err("unexpected preemption in non-preemptible pack".into()),
@@ -1708,6 +1757,9 @@ pub(crate) fn pack_tokens_to_ikv(
 /// Prefills in `chunk_toks` chunks (e.g. 256 tokens), checking `should_preempt` before every GPU
 /// chunk and every disk streaming batch. If preempted mid-file, cleanly deletes any partial temp
 /// file, releases batch scratch, restores `eng.tail`, and returns `Ok(PackOutcome::Preempted)`.
+///
+/// Runs under the TUI worker, so a GPU failure while prefilling comes back as an `Err` (after releasing the batch scratch and
+/// restoring `eng.tail`) instead of aborting: `fatal()` there skips the terminal restore.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_tokens_to_ikv_preemptible(
     eng: &Engine,
@@ -1720,7 +1772,29 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
     prefix_conditioned: bool,
     chunk_toks: usize,
     should_preempt: &AtomicBool,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<PackOutcome, String> {
+    pack_impl(
+        eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, chunk_toks, should_preempt,
+        on_progress, false,
+    )
+}
+
+/// `abort`: see `wait_cb`.
+#[allow(clippy::too_many_arguments)]
+fn pack_impl(
+    eng: &Engine,
+    tk: &Tokenizer,
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
+    prefix_conditioned: bool,
+    chunk_toks: usize,
+    should_preempt: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize),
+    abort: bool,
 ) -> Result<PackOutcome, String> {
     if should_preempt.load(Ordering::Acquire) {
         return Ok(PackOutcome::Preempted);
@@ -1775,7 +1849,11 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, off, t, false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            if let Err(e) = wait_cb(&cb, abort) {
+                eng.release_batch();
+                eng.tail.set(prev_tail);
+                return Err(e);
+            }
             off += t;
         }
     }
@@ -1793,7 +1871,11 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p_len + off, t, false, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        if let Err(e) = wait_cb(&cb, abort) {
+            eng.release_batch();
+            eng.tail.set(prev_tail);
+            return Err(e);
+        }
         off += t;
         on_progress(off, n_toks);
     }
@@ -2462,6 +2544,27 @@ pub(crate) fn stitch_mounted_ikvs(
     start_pos: usize,
     recompute_seam: usize,
 ) -> Result<StitchTiming, String> {
+    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, true)
+}
+
+/// `stitch_mounted_ikvs` for the TUI worker: a GPU failure in the seam recompute is returned, not an abort. `eng.tail` is
+/// restored first; the session needs `/clear` since KV past the stitch point is unreliable.
+pub(crate) fn stitch_mounted_ikvs_checked(
+    eng: &Engine,
+    cartridges: &[MountedIkv],
+    start_pos: usize,
+    recompute_seam: usize,
+) -> Result<StitchTiming, String> {
+    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, false)
+}
+
+fn stitch_mounted_impl(
+    eng: &Engine,
+    cartridges: &[MountedIkv],
+    start_pos: usize,
+    recompute_seam: usize,
+    abort: bool,
+) -> Result<StitchTiming, String> {
     let total_file_toks: usize = cartridges.iter().map(|c| c.n_tokens()).sum();
     let total_end = start_pos + total_file_toks;
     let swa_win_start = total_end.saturating_sub(EXT);
@@ -2508,7 +2611,10 @@ pub(crate) fn stitch_mounted_ikvs(
             let s_n = recompute_seam.min(f_len);
             let t_s = Instant::now();
             let seam_toks = cart.read_tokens_prefix(s_n)?;
-            prefill_chunks(eng, &seam_toks, g_cur, false);
+            if let Err(e) = prefill_chunks_impl(eng, &seam_toks, g_cur, false, abort) {
+                eng.tail.set(prev_tail);
+                return Err(format!("seam recompute stopped: {e}. The context is no longer reliable; run /clear."));
+            }
             seam_ms += t_s.elapsed().as_secs_f64() * 1e3;
 
             let t_m = Instant::now();
@@ -3450,7 +3556,7 @@ fn eval_stitched_against_gt(
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect()
         };
         let kl = kl_div(&gt_logits[step], &lg);
@@ -3477,7 +3583,7 @@ fn eval_stitched_against_gt(
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         cur_tok = argmax(eng.logits()) as u32;
         gen_toks.push(cur_tok);
     }
@@ -3559,7 +3665,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let raw = eng.logits().to_vec();
         let sc: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
@@ -3586,7 +3692,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let raw = eng.logits();
         let sc: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
@@ -3754,7 +3860,7 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let sc: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         let tok = argmax(&sc) as u32;
