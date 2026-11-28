@@ -1132,6 +1132,7 @@ fn run_suite(
     tasks: &[TaskSpec],
     opts: &TaskBenchOpts,
     tmp: &mut TempFileGuard,
+    sink: &mut ResultSink,
 ) -> Result<(SuiteMetrics, Vec<TaskReport>), String> {
     let sys_prompt = build_sys_prompt(suite_desc, opts.effort);
     let sys_toks = tk.encode(&sys_prompt, true);
@@ -1258,6 +1259,7 @@ fn run_suite(
             r.gen_ms,
             snippet(&r.answer, 56)
         );
+        sink.record_run(suite_name, "fp16", t.id, &r);
         fp16_runs.push(r);
     }
     let raw_mean_q_ms =
@@ -1296,6 +1298,7 @@ fn run_suite(
                         r.gen_ms,
                         snippet(&r.answer, 56)
                     );
+                    sink.record_run(suite_name, "sparse_256k", t.id, &r);
                     sparse_runs[idx] = Some(r);
                 }
                 Err(e) => {
@@ -1402,6 +1405,7 @@ fn run_suite(
             r.gen_ms,
             snippet(&r.answer, 56)
         );
+        sink.record_run(suite_name, "ikv_k3v2", t.id, &r);
         k3v2_runs.push(r);
     }
     let k3v2_mean_q_ms =
@@ -1483,6 +1487,7 @@ fn run_suite(
                 r.gen_ms,
                 snippet(&r.answer, 56)
             );
+            sink.record_run(suite_name, "ikv_kv4", t.id, &r);
             kv4_runs[idx] = Some(r);
         }
         kv4_ttft_ms =
@@ -1557,13 +1562,152 @@ fn json_esc(s: &str) -> String {
     out
 }
 
+/// One finished `(mode, task)` run of a suite that has not finished yet.
+struct PartialRun {
+    suite: String,
+    mode: &'static str,
+    task_id: String,
+    run: ModeRun,
+}
+
+/// Collects results as they finish and keeps `--json` current, so an abort (a Metal failure ends the
+/// process through `fatal()`) loses only the run in flight. Every write is atomic and carries
+/// `"complete": false` until [`ResultSink::finish`] writes `"complete": true`.
+struct ResultSink<'a> {
+    opts: &'a TaskBenchOpts,
+    t_start: Instant,
+    suites: Vec<SuiteMetrics>,
+    reports: Vec<TaskReport>,
+    partial: Vec<PartialRun>,
+    warned: bool,
+}
+
+impl<'a> ResultSink<'a> {
+    fn new(opts: &'a TaskBenchOpts, t_start: Instant) -> Self {
+        Self {
+            opts,
+            t_start,
+            suites: Vec::with_capacity(2),
+            reports: Vec::with_capacity(25),
+            partial: Vec::new(),
+            warned: false,
+        }
+    }
+
+    /// Records one finished `(mode, task)` run and rewrites the JSON.
+    fn record_run(&mut self, suite: &str, mode: &'static str, task_id: &str, run: &ModeRun) {
+        self.partial.push(PartialRun {
+            suite: suite.to_string(),
+            mode,
+            task_id: task_id.to_string(),
+            run: run.clone(),
+        });
+        self.flush();
+    }
+
+    /// A suite is whole: its per-task reports replace its partial runs.
+    fn finish_suite(&mut self, m: SuiteMetrics, reps: Vec<TaskReport>) {
+        self.partial.retain(|p| p.suite != m.name);
+        self.suites.push(m);
+        self.reports.extend(reps);
+        self.flush();
+    }
+
+    /// Final write: `"complete": true`. Returns the write error for the caller to report.
+    fn finish(&mut self, total_wall_s: f64) -> Result<(), String> {
+        write_json_report(
+            &self.opts.json_out,
+            self.opts,
+            &self.suites,
+            &self.reports,
+            &[],
+            true,
+            total_wall_s,
+        )
+    }
+
+    /// Rewrites the JSON as incomplete.
+    fn flush(&mut self) {
+        let r = write_json_report(
+            &self.opts.json_out,
+            self.opts,
+            &self.suites,
+            &self.reports,
+            &self.partial,
+            false,
+            self.t_start.elapsed().as_secs_f64(),
+        );
+        if let Err(e) = r {
+            if !self.warned {
+                self.warned = true;
+                eprintln!("[task-bench] WARNING: incremental JSON write failed: {e}");
+            }
+        }
+    }
+}
+
+/// Writes `contents` to `path`. A regular (or absent) target in a writable directory is replaced
+/// through a sibling temp file and a rename, so a reader (or an abort part-way) never sees a
+/// truncated file. Anything else (a symlink, a device such as `/dev/stdout`, a fifo, an unwritable
+/// directory, a failed temp write or rename) is written straight through to `path`, as a plain
+/// `--json` write always was.
+fn write_json_atomic(path: &str, contents: &str) -> Result<(), String> {
+    atomic_replace(
+        path,
+        contents,
+        &|p, c| std::fs::write(p, c),
+        &|from, to| std::fs::rename(from, to),
+    )
+}
+
+fn atomic_replace(
+    path: &str,
+    contents: &str,
+    write: &dyn Fn(&str, &str) -> std::io::Result<()>,
+    rename: &dyn Fn(&str, &str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let direct = || write(path, contents).map_err(|e| format!("write JSON {path}: {e}"));
+    let replaceable = match std::fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !replaceable {
+        return direct();
+    }
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    if write(&tmp, contents).is_err() {
+        // A partial temp file (ENOSPC) must not stay behind.
+        let _ = std::fs::remove_file(&tmp);
+        return direct();
+    }
+    if rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return direct();
+    }
+    Ok(())
+}
+
 fn write_json_report(
     path: &str,
     opts: &TaskBenchOpts,
     suites: &[SuiteMetrics],
     reports: &[TaskReport],
+    partial: &[PartialRun],
+    complete: bool,
     total_wall_s: f64,
 ) -> Result<(), String> {
+    let j = render_json_report(opts, suites, reports, partial, complete, total_wall_s);
+    write_json_atomic(path, &j)
+}
+
+fn render_json_report(
+    opts: &TaskBenchOpts,
+    suites: &[SuiteMetrics],
+    reports: &[TaskReport],
+    partial: &[PartialRun],
+    complete: bool,
+    total_wall_s: f64,
+) -> String {
     let mut j = String::with_capacity(32768);
     let n_total = reports.len();
     let fp16_pass = reports.iter().filter(|r| r.fp16.passed).count();
@@ -1582,6 +1726,7 @@ fn write_json_report(
     j.push_str("{\n");
     j.push_str(&format!(
         "  \"benchmark\": \"inkling-ikv-25-task-long-context\",\n\
+         \x20 \"complete\": {complete},\n\
          \x20 \"swa_window_tokens\": {EXT},\n\
          \x20 \"effort\": {:.2},\n\
          \x20 \"max_new\": {},\n\
@@ -1719,9 +1864,26 @@ fn write_json_report(
             json_esc(&snippet(&r.ikv_k3v2.answer, 140)),
         ));
     }
-    j.push_str("  ]\n}\n");
-
-    std::fs::write(path, j).map_err(|e| format!("write JSON {path}: {e}"))
+    if complete {
+        j.push_str("  ]\n}\n");
+    } else {
+        // Runs of the suite in flight; absent from the final file, where `tasks` holds them.
+        j.push_str("  ],\n  \"partial_runs\": [\n");
+        for (pi, p) in partial.iter().enumerate() {
+            let comma = if pi + 1 < partial.len() { "," } else { "" };
+            j.push_str(&format!(
+                "    {{\"suite\": {}, \"mode\": {}, \"task\": {}, \"pass\": {}, \"gen_tok\": {}, \"answer\": {}}}{comma}\n",
+                json_esc(&p.suite),
+                json_esc(p.mode),
+                json_esc(&p.task_id),
+                p.run.passed,
+                p.run.gen_tokens,
+                json_esc(&snippet(&p.run.answer, 140)),
+            ));
+        }
+        j.push_str("  ]\n}\n");
+    }
+    j
 }
 
 // =============================================================================
@@ -1733,6 +1895,9 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         eprintln!("[task-bench] error: requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)");
         return;
     }
+
+    // A Metal failure aborts without running destructors, so earlier runs may have left files.
+    crate::tempfiles::sweep_stale_tmp(crate::tempfiles::TASK_BENCH_PREFIX);
 
     let t_all = Instant::now();
     let mut tmp = TempFileGuard::new();
@@ -1762,8 +1927,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
     };
     let suite_b_files = build_suite_b_files(tk);
 
-    let mut all_suites: Vec<SuiteMetrics> = Vec::with_capacity(2);
-    let mut all_reports: Vec<TaskReport> = Vec::with_capacity(25);
+    let mut sink = ResultSink::new(opts, t_all);
 
     match run_suite(
         eng,
@@ -1774,10 +1938,10 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         SUITE_A_TASKS,
         opts,
         &mut tmp,
+        &mut sink,
     ) {
         Ok((m, reps)) => {
-            all_suites.push(m);
-            all_reports.extend(reps);
+            sink.finish_suite(m, reps);
         }
         Err(e) => {
             eprintln!("[task-bench] Suite A+C failed: {e}");
@@ -1794,10 +1958,10 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         SUITE_B_TASKS,
         opts,
         &mut tmp,
+        &mut sink,
     ) {
         Ok((m, reps)) => {
-            all_suites.push(m);
-            all_reports.extend(reps);
+            sink.finish_suite(m, reps);
         }
         Err(e) => {
             eprintln!("[task-bench] Suite B failed: {e}");
@@ -1806,6 +1970,8 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
     }
 
     let total_wall_s = t_all.elapsed().as_secs_f64();
+    let all_suites = &sink.suites;
+    let all_reports = &sink.reports;
 
     // =========================================================================
     // FINAL REPORT 1: Detailed 25-Task Table
@@ -1827,7 +1993,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         println!("  {}", "-".repeat(112));
     }
 
-    for r in &all_reports {
+    for r in all_reports {
         let dist_s = if r.min_dist_tok == r.max_dist_tok {
             format!("{:>6} tok", r.min_dist_tok)
         } else {
@@ -1975,7 +2141,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         "Suite", "Context", "Raw TTFT", "IKV-K3V2", "Speedup", "Disk (vs FP16)", "Sparse Top-K"
     );
     println!("  {}", "-".repeat(106));
-    for s in &all_suites {
+    for s in all_suites {
         let raw_ttft = s.raw_prefill_ms + s.raw_mean_q_ms;
         let k3v2_ttft = s.k3v2_open_ms + s.k3v2_sys_ms + s.k3v2_stitch_ms + s.k3v2_mean_q_ms;
         let speedup = raw_ttft / k3v2_ttft.max(0.05);
@@ -1995,7 +2161,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         );
     }
 
-    if let Err(e) = write_json_report(&opts.json_out, opts, &all_suites, &all_reports, total_wall_s) {
+    if let Err(e) = sink.finish(total_wall_s) {
         eprintln!("\n[task-bench] WARNING: failed to write JSON report: {e}");
     } else {
         println!("\n[task-bench] JSON summary written to {}", opts.json_out);
@@ -2010,6 +2176,215 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_run(passed: bool, answer: &str) -> ModeRun {
+        ModeRun {
+            passed,
+            matched_rules: 1,
+            total_rules: 1,
+            gen_tokens: 7,
+            q_ms: 1.0,
+            gen_ms: 2.0,
+            answer: answer.to_string(),
+            thinking_chars: 0,
+        }
+    }
+
+    fn test_report(id: &str, suite: &str) -> TaskReport {
+        TaskReport {
+            id: id.to_string(),
+            suite: suite.to_string(),
+            category: Category::SingleHopCode,
+            min_dist_tok: 2000,
+            max_dist_tok: 2000,
+            fp16: test_run(true, "alpha"),
+            ikv_k3v2: test_run(false, "beta \"quoted\""),
+            sparse_256k: None,
+            ikv_kv4: None,
+        }
+    }
+
+    fn test_suite(name: &str) -> SuiteMetrics {
+        SuiteMetrics {
+            name: name.to_string(),
+            n_files: 1,
+            n_tasks: 1,
+            sys_tokens: 1,
+            files_tokens: 1,
+            base_tokens: 2,
+            n_far_pages: 1,
+            sparse_top_k: 1,
+            raw_fp16_bytes: 1,
+            raw_prefill_ms: 1.0,
+            raw_mean_q_ms: 1.0,
+            k3v2_disk_bytes: 1,
+            k3v2_pack_ms: 1.0,
+            k3v2_open_ms: 1.0,
+            k3v2_sys_ms: 1.0,
+            k3v2_stitch_ms: 1.0,
+            k3v2_mean_q_ms: 1.0,
+            k3v2_swa_skipped: 0,
+            kv4_disk_bytes: 0,
+            kv4_ttft_ms: 0.0,
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("inkling_tbjson_unit_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn leftover_tmps(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn json_atomic_write_replaces_whole_file_and_leaves_no_temp() {
+        let d = scratch_dir("atomic");
+        let path = d.join("out.json");
+        let path = path.to_str().unwrap();
+        write_json_atomic(path, "{\"v\": 1}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"v\": 1}\n");
+        write_json_atomic(path, "{\"v\": 2}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"v\": 2}\n");
+        assert!(leftover_tmps(&d).is_empty(), "temp file must be renamed away");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_atomic_write_through_a_symlink_keeps_the_link() {
+        let d = scratch_dir("symlink");
+        let real = d.join("real.json");
+        let link = d.join("link.json");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_json_atomic(link.to_str().unwrap(), "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_atomic_write_to_a_device_writes_directly() {
+        use std::os::unix::fs::FileTypeExt;
+        write_json_atomic("/dev/null", "{\"v\": 1}\n").unwrap();
+        let md = std::fs::symlink_metadata("/dev/null").unwrap();
+        assert!(md.file_type().is_char_device(), "/dev/null must not be replaced");
+    }
+
+    #[test]
+    fn json_atomic_write_temp_write_failure_removes_partial_and_writes_directly() {
+        let d = scratch_dir("tmpfail");
+        let path = d.join("out.json");
+        let path = path.to_str().unwrap();
+        let tmp_prefix = format!("{path}.tmp.");
+        // Simulates ENOSPC: the temp file is created and filled in part, then the write fails.
+        let write = |p: &str, c: &str| -> std::io::Result<()> {
+            if p.starts_with(&tmp_prefix) {
+                std::fs::write(p, &c[..1])?;
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            std::fs::write(p, c)
+        };
+        atomic_replace(path, "whole", &write, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "whole");
+        assert!(leftover_tmps(&d).is_empty(), "partial temp file must be removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_atomic_write_rename_failure_removes_temp_and_writes_directly() {
+        let d = scratch_dir("renfail");
+        let path = d.join("out.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, "old").unwrap();
+        let rename = |_: &str, _: &str| -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+        };
+        atomic_replace(path, "new", &|p, c| std::fs::write(p, c), &rename).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_sink_new_does_not_touch_a_previous_results_file() {
+        let d = scratch_dir("sinknew");
+        let path = d.join("res.json");
+        std::fs::write(&path, "PREVIOUS COMPLETE RUN").unwrap();
+        let opts = TaskBenchOpts {
+            json_out: path.to_str().unwrap().to_string(),
+            ..TaskBenchOpts::default()
+        };
+        let _sink = ResultSink::new(&opts, Instant::now());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "PREVIOUS COMPLETE RUN");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_sink_writes_after_each_run_and_marks_completion() {
+        let d = scratch_dir("sink");
+        let path = d.join("res.json");
+        let opts = TaskBenchOpts {
+            json_out: path.to_str().unwrap().to_string(),
+            ..TaskBenchOpts::default()
+        };
+        let read = || std::fs::read_to_string(&path).unwrap();
+        let mut sink = ResultSink::new(&opts, Instant::now());
+
+        assert!(!path.exists(), "nothing is written before the first finished run");
+
+        // One finished run reaches the file before the suite is whole.
+        sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));
+        let mid = read();
+        assert!(mid.contains("\"complete\": false"));
+        assert!(mid.contains("\"partial_runs\""));
+        assert!(mid.contains("\"mode\": \"fp16\", \"task\": \"A01\", \"pass\": true"));
+        assert!(mid.contains("\"answer\": \"first\""));
+
+        sink.record_run("S1", "ikv_k3v2", "A01", &test_run(false, "second"));
+        assert!(read().contains("\"answer\": \"second\""));
+        assert!(read().contains("\"answer\": \"first\""), "earlier runs stay in the file");
+
+        // A whole suite moves its runs into `tasks`, still incomplete.
+        sink.finish_suite(test_suite("S1"), vec![test_report("A01", "S1")]);
+        let after_suite = read();
+        assert!(after_suite.contains("\"complete\": false"));
+        assert!(after_suite.contains("\"id\": \"A01\""));
+        assert!(
+            after_suite.contains("\"partial_runs\": [\n  ]"),
+            "a finished suite's partial runs are dropped"
+        );
+        assert!(after_suite.contains("\"total_tasks\": 1"));
+
+        sink.finish(12.5).unwrap();
+        let fin = read();
+        assert!(fin.contains("\"complete\": true"));
+        assert!(!fin.contains("\"partial_runs\""), "final file keeps the original shape");
+        for key in ["\"benchmark\"", "\"overall\"", "\"categories\"", "\"suites\"", "\"tasks\""] {
+            assert!(fin.contains(key), "final file lost {key}");
+        }
+        assert!(fin.starts_with("{\n") && fin.ends_with("}\n"));
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_report_survives_zero_finished_suites() {
+        let opts = TaskBenchOpts::default();
+        let j = render_json_report(&opts, &[], &[], &[], false, 0.0);
+        assert!(j.contains("\"total_tasks\": 0"));
+        assert!(j.contains("\"suites\": [\n  ]"));
+        assert!(j.contains("\"partial_runs\": [\n  ]"));
+    }
 
     #[test]
     fn verify_all_suite_a_anchors_exist_and_are_far_from_eof() {
