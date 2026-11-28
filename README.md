@@ -62,7 +62,7 @@ sudo sysctl iogpu.wired_limit_mb=20480   # example: 20 GB for the GPU
 sudo sysctl iogpu.wired_limit_mb=0       # back to the default (a reboot also resets it)
 ```
 
-A run that stops this way ends without cleanup. The next `check` or `task-bench` removes the leftover `/tmp/inkling_ikv_test_<pid>_*.ikv` (or `/tmp/inkling_tb_<pid>_*.ikv`) files of processes that no longer exist, and `task-bench` keeps `--json` current after every finished run (`"complete": false` until the last task is done).
+A run that stops this way ends without cleanup. The next `check` removes the leftover `/tmp/inkling_ikv_test_<pid>_*.ikv` files of processes that no longer exist, and the next `task-bench` does the same for its `/tmp/inkling_tb_<pid>_*.ikv` files. `task-bench` also keeps `--json` current after every finished run (`"complete": false` until the last task is done).
 
 ### TUI Harness Commands & Options
 

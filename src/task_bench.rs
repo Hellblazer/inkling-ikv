@@ -1646,15 +1646,45 @@ impl<'a> ResultSink<'a> {
     }
 }
 
-/// Writes `contents` to `path` through a sibling temp file and a rename, so a reader (or an abort
-/// part-way) never sees a truncated file.
+/// Writes `contents` to `path`. A regular (or absent) target in a writable directory is replaced
+/// through a sibling temp file and a rename, so a reader (or an abort part-way) never sees a
+/// truncated file. Anything else (a symlink, a device such as `/dev/stdout`, a fifo, an unwritable
+/// directory, a failed temp write or rename) is written straight through to `path`, as a plain
+/// `--json` write always was.
 fn write_json_atomic(path: &str, contents: &str) -> Result<(), String> {
+    atomic_replace(
+        path,
+        contents,
+        &|p, c| std::fs::write(p, c),
+        &|from, to| std::fs::rename(from, to),
+    )
+}
+
+fn atomic_replace(
+    path: &str,
+    contents: &str,
+    write: &dyn Fn(&str, &str) -> std::io::Result<()>,
+    rename: &dyn Fn(&str, &str) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let direct = || write(path, contents).map_err(|e| format!("write JSON {path}: {e}"));
+    let replaceable = match std::fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !replaceable {
+        return direct();
+    }
     let tmp = format!("{path}.tmp.{}", std::process::id());
-    std::fs::write(&tmp, contents).map_err(|e| format!("write JSON {tmp}: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    if write(&tmp, contents).is_err() {
+        // A partial temp file (ENOSPC) must not stay behind.
         let _ = std::fs::remove_file(&tmp);
-        format!("rename JSON {tmp} -> {path}: {e}")
-    })
+        return direct();
+    }
+    if rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return direct();
+    }
+    Ok(())
 }
 
 fn write_json_report(
@@ -1898,7 +1928,6 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
     let suite_b_files = build_suite_b_files(tk);
 
     let mut sink = ResultSink::new(opts, t_all);
-    sink.flush();
 
     match run_suite(
         eng,
@@ -2230,16 +2259,73 @@ mod tests {
     }
 
     #[test]
-    fn json_atomic_write_failed_rename_keeps_old_target_and_removes_temp() {
-        let d = scratch_dir("atomic_fail");
-        // A non-empty directory at the target makes the rename fail.
-        let target = d.join("out.json");
-        std::fs::create_dir(&target).unwrap();
-        std::fs::write(target.join("keep"), b"x").unwrap();
-        let err = write_json_atomic(target.to_str().unwrap(), "{}").unwrap_err();
-        assert!(err.contains("rename JSON"), "{err}");
-        assert!(target.join("keep").exists());
-        assert!(leftover_tmps(&d).is_empty(), "failed rename must not leave the temp file");
+    fn json_atomic_write_through_a_symlink_keeps_the_link() {
+        let d = scratch_dir("symlink");
+        let real = d.join("real.json");
+        let link = d.join("link.json");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_json_atomic(link.to_str().unwrap(), "new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_atomic_write_to_a_device_writes_directly() {
+        use std::os::unix::fs::FileTypeExt;
+        write_json_atomic("/dev/null", "{\"v\": 1}\n").unwrap();
+        let md = std::fs::symlink_metadata("/dev/null").unwrap();
+        assert!(md.file_type().is_char_device(), "/dev/null must not be replaced");
+    }
+
+    #[test]
+    fn json_atomic_write_temp_write_failure_removes_partial_and_writes_directly() {
+        let d = scratch_dir("tmpfail");
+        let path = d.join("out.json");
+        let path = path.to_str().unwrap();
+        let tmp_prefix = format!("{path}.tmp.");
+        // Simulates ENOSPC: the temp file is created and filled in part, then the write fails.
+        let write = |p: &str, c: &str| -> std::io::Result<()> {
+            if p.starts_with(&tmp_prefix) {
+                std::fs::write(p, &c[..1])?;
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            std::fs::write(p, c)
+        };
+        atomic_replace(path, "whole", &write, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "whole");
+        assert!(leftover_tmps(&d).is_empty(), "partial temp file must be removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_atomic_write_rename_failure_removes_temp_and_writes_directly() {
+        let d = scratch_dir("renfail");
+        let path = d.join("out.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, "old").unwrap();
+        let rename = |_: &str, _: &str| -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+        };
+        atomic_replace(path, "new", &|p, c| std::fs::write(p, c), &rename).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn json_sink_new_does_not_touch_a_previous_results_file() {
+        let d = scratch_dir("sinknew");
+        let path = d.join("res.json");
+        std::fs::write(&path, "PREVIOUS COMPLETE RUN").unwrap();
+        let opts = TaskBenchOpts {
+            json_out: path.to_str().unwrap().to_string(),
+            ..TaskBenchOpts::default()
+        };
+        let _sink = ResultSink::new(&opts, Instant::now());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "PREVIOUS COMPLETE RUN");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2254,9 +2340,7 @@ mod tests {
         let read = || std::fs::read_to_string(&path).unwrap();
         let mut sink = ResultSink::new(&opts, Instant::now());
 
-        sink.flush();
-        assert!(read().contains("\"complete\": false"));
-        assert!(!read().contains("\"task\": \"A01\""));
+        assert!(!path.exists(), "nothing is written before the first finished run");
 
         // One finished run reaches the file before the suite is whole.
         sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));

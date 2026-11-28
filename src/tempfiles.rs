@@ -93,6 +93,11 @@ mod tests {
     fn pid_alive_knows_self_and_dead() {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(DEAD_PID));
+        // pid 1 exists and is not ours: kill(1, 0) fails with EPERM, which must count as alive.
+        // Root may signal it (rc 0), so the EPERM branch is only reached by a non-root user.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(pid_alive(1), "EPERM must count as alive");
+        }
     }
 
     #[test]
