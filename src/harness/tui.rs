@@ -769,6 +769,11 @@ impl AgentApp {
                     self.live_text.clear();
                     self.push_line(LineStyle::Error, err);
                 }
+                // A background shadow-pack failure says nothing about the turn in flight: show it and leave
+                // `generating`, the live output, `pending_tools` and the modal alone.
+                WorkerEvent::PackError { file, msg } => {
+                    self.push_line(LineStyle::Error, pack_error_text(&file, &msg));
+                }
             }
         }
 
@@ -2016,6 +2021,13 @@ impl AgentApp {
 // Split-Pane ANSI Renderer
 // =============================================================================
 
+/// Transcript text for a shadow-pack failure (`WorkerEvent::PackError`).
+fn pack_error_text(file: &str, msg: &str) -> String {
+    format!(
+        "shadow .ikv pack of {file} failed: {msg}. Further pack failures with this error are recorded in the manifest without a message."
+    )
+}
+
 fn single_line_preview(s: &str, max_chars: usize) -> String {
     let clean: String = s
         .chars()
@@ -2766,4 +2778,34 @@ pub fn run_plain_loop(
 
     app.worker.shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_error_text_names_the_file_and_the_error() {
+        let t = pack_error_text("src/a.rs", "disk full");
+        assert!(t.contains("src/a.rs") && t.contains("disk full"), "{t}");
+    }
+
+    /// `App` owns a live `WorkerHandle`, so the handler cannot be driven from a unit test; check its source instead.
+    /// A `PackError` is a background event: it must only add a transcript line, never touch the turn state that the
+    /// `Error` arm resets (`generating`, live output) or the queues and modal that gate the next message.
+    #[test]
+    fn pack_error_leaves_the_turn_state_alone() {
+        let src = include_str!("tui.rs");
+        let src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let start = src.find("WorkerEvent::PackError {").expect("PackError arm");
+        let rest = &src[start..];
+        let arm = &rest[..rest.find("\n                }\n").expect("end of arm")];
+        assert!(arm.contains("self.push_line(LineStyle::Error, pack_error_text("), "{arm}");
+        for forbidden in ["generating", "live_text", "live_thinking", "pending_tools", "pending_modal", "batch_results"] {
+            assert!(!arm.contains(forbidden), "PackError arm touches {forbidden}: {arm}");
+        }
+        // and the turn-error arm is unchanged: it still ends the turn
+        let err = &src[src.find("WorkerEvent::Error(err) => {").expect("Error arm")..start];
+        assert!(err.contains("self.generating = false;"), "{err}");
+    }
 }
