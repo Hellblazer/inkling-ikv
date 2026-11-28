@@ -2527,6 +2527,39 @@ fn pack_impl(
 // Multi-File `.ikv` Stitching Engine
 // =============================================================================
 
+/// A stitch failure, with whether it may already have changed live foreground state. `touched` is set only on the code
+/// paths that write into live state (the dense SWA ring and conv-state, a Kv256k session); validation and scratch-only
+/// errors are clean. A bare `String` converts to a clean error, so `?` on the read and check steps stays as it was.
+#[derive(Debug)]
+pub struct StitchErr {
+    pub msg: String,
+    pub touched: bool,
+}
+
+impl StitchErr {
+    fn touched(msg: String) -> Self {
+        Self { msg, touched: true }
+    }
+}
+
+impl From<String> for StitchErr {
+    fn from(msg: String) -> Self {
+        Self { msg, touched: false }
+    }
+}
+
+impl From<StitchErr> for String {
+    fn from(e: StitchErr) -> Self {
+        e.msg
+    }
+}
+
+impl std::fmt::Display for StitchErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
 pub(crate) struct StitchTiming {
     pub(crate) mounted_tokens: usize,
     pub(crate) mount_decode_ms: f64,
@@ -2544,7 +2577,7 @@ pub(crate) fn stitch_mounted_ikvs(
     start_pos: usize,
     recompute_seam: usize,
 ) -> Result<StitchTiming, String> {
-    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, true)
+    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, true).map_err(String::from)
 }
 
 /// `stitch_mounted_ikvs` for the TUI worker: a GPU failure in the seam recompute is returned, not an abort. `eng.tail` is
@@ -2554,7 +2587,7 @@ pub(crate) fn stitch_mounted_ikvs_checked(
     cartridges: &[MountedIkv],
     start_pos: usize,
     recompute_seam: usize,
-) -> Result<StitchTiming, String> {
+) -> Result<StitchTiming, StitchErr> {
     stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, false)
 }
 
@@ -2564,7 +2597,7 @@ fn stitch_mounted_impl(
     start_pos: usize,
     recompute_seam: usize,
     abort: bool,
-) -> Result<StitchTiming, String> {
+) -> Result<StitchTiming, StitchErr> {
     let total_file_toks: usize = cartridges.iter().map(|c| c.n_tokens()).sum();
     let total_end = start_pos + total_file_toks;
     let swa_win_start = total_end.saturating_sub(EXT);
@@ -2580,6 +2613,9 @@ fn stitch_mounted_impl(
         eng.ensure_batch(recompute_seam.min(eng.chunk));
     }
 
+    // `touched`: live state (the SWA ring, conv-state, or KV rewritten by a seam prefill) may already differ from before
+    // the call. Reading and writing KV rows at or past `start_pos` is not live state.
+    let mut touched = false;
     let mut g_cur = start_pos;
     let k_files = cartridges.len();
     for (idx, cart) in cartridges.iter().enumerate() {
@@ -2590,37 +2626,42 @@ fn stitch_mounted_impl(
         if recompute_seam == 0 {
             let t0 = Instant::now();
             // 1. Mount Full KV (all tokens of this file)
-            disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, 0)?;
+            disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, 0).map_err(|e| StitchErr { msg: e, touched })?;
 
             // 2. Mount SWA tail ONLY if this file overlaps the live [total_end - 1024 .. total_end) window!
             let ov_start = g_cur.max(swa_win_start);
             if ov_start < g_end {
                 let loc_start = ov_start - g_cur;
-                disk_bytes_read += cart.mount_swa_range_into_engine(eng, g_cur, loc_start, f_len)?;
+                touched = true; // overwrites live ring entries
+                disk_bytes_read += cart.mount_swa_range_into_engine(eng, g_cur, loc_start, f_len).map_err(StitchErr::touched)?;
             } else {
                 swa_files_skipped += 1;
             }
 
             // 3. Mount conv-state tail ONLY from the very last file!
             if is_last {
-                disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+                touched = true;
+                disk_bytes_read += cart.mount_cs_into_engine(eng).map_err(StitchErr::touched)?;
             }
             mount_decode_ms += t0.elapsed().as_secs_f64() * 1e3;
         } else {
             // Seam refresh path: recompute first `s_n` boundary tokens of this file with real preceding context!
             let s_n = recompute_seam.min(f_len);
             let t_s = Instant::now();
-            let seam_toks = cart.read_tokens_prefix(s_n)?;
+            let seam_toks = cart.read_tokens_prefix(s_n).map_err(|e| StitchErr { msg: e, touched })?;
             if let Err(e) = prefill_chunks_impl(eng, &seam_toks, g_cur, false, abort) {
                 eng.tail.set(prev_tail);
-                return Err(format!("seam recompute stopped: {e}. The context is no longer reliable; run /clear."));
+                return Err(StitchErr::touched(format!(
+                    "seam recompute stopped: {e}. The context is no longer reliable; run /clear."
+                )));
             }
+            touched = true;
             seam_ms += t_s.elapsed().as_secs_f64() * 1e3;
 
             let t_m = Instant::now();
             // Mount remaining Full KV [s_n .. f_len)
             if s_n < f_len {
-                disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, s_n)?;
+                disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, s_n).map_err(StitchErr::touched)?;
             }
 
             // SWA tail is needed either because a subsequent file will refresh its seam OR because
@@ -2633,8 +2674,9 @@ fn stitch_mounted_impl(
                     loc_from = loc_from.max(ov_start.saturating_sub(g_cur));
                 }
                 if loc_from < f_len {
-                    disk_bytes_read +=
-                        cart.mount_swa_range_into_engine(eng, g_cur, loc_from, f_len)?;
+                    disk_bytes_read += cart
+                        .mount_swa_range_into_engine(eng, g_cur, loc_from, f_len)
+                        .map_err(StitchErr::touched)?;
                 }
             } else {
                 swa_files_skipped += 1;
@@ -2642,7 +2684,7 @@ fn stitch_mounted_impl(
 
             // Restore end conv-state of this file (unless the seam covered the entire file)
             if s_n < f_len {
-                disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+                disk_bytes_read += cart.mount_cs_into_engine(eng).map_err(StitchErr::touched)?;
             }
             mount_decode_ms += t_m.elapsed().as_secs_f64() * 1e3;
         }
@@ -2672,10 +2714,10 @@ pub(crate) fn stitch_ikv_into_kv256k(
     pool: &mut Kv256kPool,
     sess: &mut Kv256kSession,
     cart: &MountedIkv,
-) -> Result<StitchTiming, String> {
+) -> Result<StitchTiming, StitchErr> {
     let f_len = cart.n_tokens();
     if f_len == 0 {
-        return Err("cannot mount empty .ikv cartridge".into());
+        return Err("cannot mount empty .ikv cartridge".to_string().into());
     }
     let start_pos = sess.pos;
     let end_pos = start_pos + f_len;
@@ -2683,13 +2725,15 @@ pub(crate) fn stitch_ikv_into_kv256k(
         return Err(format!(
             "mounting {} ({f_len} tok) would exceed Kv256k ctx {} (current {})",
             cart.header.source_name, pool.cfg.max_ctx, start_pos
-        ));
+        )
+        .into());
     }
     if f_len > eng.max_ctx {
         return Err(format!(
             "cartridge {} ({f_len} tok) exceeds transient unpack capacity ({} tok)",
             cart.header.source_name, eng.max_ctx
-        ));
+        )
+        .into());
     }
 
     let t0 = Instant::now();
@@ -2714,7 +2758,9 @@ pub(crate) fn stitch_ikv_into_kv256k(
 
     // 4. Compress & append straight into `Kv256kPool` (with shared `pool.k_dc_mean`, `WHT-2bit-sketch`,
     //    Tiered-SWA graduation, and FP16 CS rotation!)
-    pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true)?;
+    // Steps 1-3 only fill `eng` scratch. From here the session is written (conv-state slot, page lists) and the page
+    // allocations that can fail run before `sess.pos` moves, so an error leaves it half-appended.
+    pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
 
     // 5. Immediately release transient dense FP16 scratch!
     eng.shrink_kv();
@@ -2925,26 +2971,29 @@ pub fn stitch_ikv_slice_dense(
     t_start: usize,
     t_end: usize,
     load_eof_swa_and_cs: bool,
-) -> Result<SliceStitchStats, String> {
+) -> Result<SliceStitchStats, StitchErr> {
     let n_toks = cart.n_tokens();
     if t_start >= t_end || t_end > n_toks {
         return Err(format!(
             "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
             cart.header.source_name
-        ));
+        )
+        .into());
     }
     let len = t_end - t_start;
     if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
         return Err(format!(
             "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
-        ));
+        )
+        .into());
     }
     let end_pos = pos + len;
     if end_pos + 64 > eng.max_ctx {
         return Err(format!(
             "stitching {} slice ({len} tok) exceeds dense ctx {} (current {pos})",
             cart.header.source_name, eng.max_ctx
-        ));
+        )
+        .into());
     }
 
     let t0 = Instant::now();
@@ -2959,8 +3008,11 @@ pub fn stitch_ikv_slice_dense(
         let swa_win_start = end_pos.saturating_sub(EXT);
         let swa_first = pos.max(swa_win_start);
         let loc_start = t_start + (swa_first - pos);
-        disk_bytes_read += cart.mount_swa_slice_into_engine(eng, pos, t_start, loc_start, t_end)?;
-        disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+        // Overwrites live ring entries, then conv-state: an error from here on leaves them half-written.
+        disk_bytes_read += cart
+            .mount_swa_slice_into_engine(eng, pos, t_start, loc_start, t_end)
+            .map_err(StitchErr::touched)?;
+        disk_bytes_read += cart.mount_cs_into_engine(eng).map_err(StitchErr::touched)?;
     } else {
         let cs_bytes = eng.cs.length();
         unsafe {
@@ -2990,19 +3042,21 @@ pub fn stitch_ikv_slice_kv256k(
     t_start: usize,
     t_end: usize,
     load_eof_swa_and_cs: bool,
-) -> Result<SliceStitchStats, String> {
+) -> Result<SliceStitchStats, StitchErr> {
     let n_toks = cart.n_tokens();
     if t_start >= t_end || t_end > n_toks {
         return Err(format!(
             "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
             cart.header.source_name
-        ));
+        )
+        .into());
     }
     let len = t_end - t_start;
     if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
         return Err(format!(
             "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
-        ));
+        )
+        .into());
     }
     let start_pos = sess.pos;
     let end_pos = start_pos + len;
@@ -3010,13 +3064,15 @@ pub fn stitch_ikv_slice_kv256k(
         return Err(format!(
             "stitching {} slice ({len} tok) exceeds Kv256k ctx {} (current {start_pos})",
             cart.header.source_name, pool.cfg.max_ctx
-        ));
+        )
+        .into());
     }
     if len > eng.max_ctx {
         return Err(format!(
             "slice {} ({len} tok) exceeds transient unpack capacity ({} tok)",
             cart.header.source_name, eng.max_ctx
-        ));
+        )
+        .into());
     }
 
     let t0 = Instant::now();
@@ -3037,9 +3093,10 @@ pub fn stitch_ikv_slice_kv256k(
                 cart.mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)?;
         }
         disk_bytes_read += cart.mount_cs_into_engine(eng)?;
-        pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true)?;
+        // Steps up to here only fill `eng` scratch; the append writes the session and can fail before `sess.pos` moves.
+        pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
     } else {
-        pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false)?;
+        pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false).map_err(StitchErr::touched)?;
         if let Some(cs_slot) = sess.cs_slot {
             pool.zero_cs_slots(&[cs_slot]);
         }
