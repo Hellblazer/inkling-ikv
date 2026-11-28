@@ -1,6 +1,7 @@
 mod harness;
 mod ikv;
 mod task_bench;
+mod tempfiles;
 
 use inkling::engine::Engine;
 use inkling::tokenizer::Tokenizer;
