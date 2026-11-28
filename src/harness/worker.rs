@@ -215,6 +215,12 @@ pub enum WorkerEvent {
     },
     Info(String),
     Error(String),
+    /// A shadow-pack failure. Unlike `Error` it is not about the turn in flight, so the TUI shows it without touching
+    /// the generating state, live output, queued tools or modal.
+    PackError {
+        file: String,
+        msg: String,
+    },
 }
 
 pub struct WorkerHandle {
@@ -585,7 +591,7 @@ fn refuse_after_gpu_failure(fg: &mut FgState, cmd: &WorkerCmd, evt_tx: &Sender<W
     true
 }
 
-/// Reports failed shadow packs: one `Error` naming the file, then silence while the same text repeats, so a persistent
+/// Reports failed shadow packs: one `PackError` naming the file, then silence while the same text repeats, so a persistent
 /// failure does not raise one error per workspace file. A different error text, a successful pack (`rearm`) or `/clear`
 /// speaks again. The packer works on a backed-up copy of the foreground state (dense) or on scratch outside it (sparse),
 /// and waits every chunk, so a failure here leaves the foreground session intact and `fg.gpu_failed` as it was.
@@ -600,9 +606,10 @@ impl PackFailureGate {
             return;
         }
         self.last = Some(err.to_string());
-        let _ = evt_tx.send(WorkerEvent::Error(format!(
-            "shadow .ikv pack of {rel_path} failed: {err}. Further pack failures with this error are recorded in the manifest without a message."
-        )));
+        let _ = evt_tx.send(WorkerEvent::PackError {
+            file: rel_path.to_string(),
+            msg: err.to_string(),
+        });
     }
 
     fn rearm(&mut self) {
@@ -2558,7 +2565,7 @@ mod gpu_failure_tests {
         assert!(!refuse_after_gpu_failure(&mut fg, &cmd, &tx));
     }
 
-    /// One `Error` naming the file; the same text again is silent; a different text, `rearm` (a successful pack or
+    /// One `PackError` naming the file; the same text again is silent; a different text, `rearm` (a successful pack or
     /// `/clear`) speak again.
     #[test]
     fn shadow_pack_failure_sends_an_error_naming_the_file() {
@@ -2570,17 +2577,17 @@ mod gpu_failure_tests {
         gate.rearm();
         gate.report(&tx, "src/d.rs", "disk full");
         drop(tx);
-        let evs: Vec<String> = rx
+        let evs: Vec<(String, String)> = rx
             .iter()
             .map(|e| match e {
-                WorkerEvent::Error(m) => m,
-                _ => panic!("expected WorkerEvent::Error"),
+                WorkerEvent::PackError { file, msg } => (file, msg),
+                _ => panic!("expected WorkerEvent::PackError"),
             })
             .collect();
         assert_eq!(evs.len(), 3, "{evs:?}");
-        assert!(evs[0].contains("src/a.rs") && evs[0].contains("Metal command buffer failed"), "{}", evs[0]);
-        assert!(evs[1].contains("src/c.rs") && evs[1].contains("disk full"), "{}", evs[1]);
-        assert!(evs[2].contains("src/d.rs"), "{}", evs[2]);
+        assert!(evs[0].0 == "src/a.rs" && evs[0].1.contains("Metal command buffer failed"), "{:?}", evs[0]);
+        assert!(evs[1].0 == "src/c.rs" && evs[1].1.contains("disk full"), "{:?}", evs[1]);
+        assert!(evs[2].0 == "src/d.rs", "{:?}", evs[2]);
     }
 
     /// The re-arm sites: a successful pack, and `/clear`. Removing either fails here.
