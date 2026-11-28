@@ -416,6 +416,9 @@ struct FgState {
     temp: f32,
     telemetry: TokenTelemetry,
     backup: Option<FgKvBackup>,
+    /// Sticky: a GPU failure was reported for the foreground session, so conv/SWA state (and the Kv256k session position)
+    /// may be ahead of `pos`. Commands that would prefill or generate on it refuse until `clear()`.
+    gpu_failed: bool,
 }
 
 impl FgState {
@@ -430,6 +433,7 @@ impl FgState {
             temp,
             telemetry: TokenTelemetry::new(max_ctx),
             backup: None,
+            gpu_failed: false,
         }
     }
 
@@ -440,14 +444,20 @@ impl FgState {
     }
 
     fn clear(&mut self, eng: &Engine) {
+        self.reset_state();
+        eng.reset();
+    }
+
+    /// The host-side half of `clear`: everything but the engine. Lifts `gpu_failed`.
+    fn reset_state(&mut self) {
         self.backup = None;
         self.pos = 0;
         self.pending = None;
         self.needs_close_model = false;
         self.initialized = false;
         self.pinned_first_user = false;
+        self.gpu_failed = false;
         self.telemetry.clear();
-        eng.reset();
     }
 }
 
@@ -503,6 +513,47 @@ fn gpu_failure(what: &str, msg: &str) -> String {
     format!("{what} stopped: {msg}. The context is no longer reliable; run /clear.")
 }
 
+/// `gpu_failure` for a failure in the foreground session: also latches `fg.gpu_failed`, so later turns refuse until `/clear`.
+fn fg_gpu_failure(fg: &mut FgState, what: &str, msg: &str) -> String {
+    fg.gpu_failed = true;
+    gpu_failure(what, msg)
+}
+
+/// True (after sending one `Error` and touching nothing else) when `cmd` would prefill or generate on foreground state that a
+/// GPU failure left unreliable. Covers every command that reads or advances it: `UserMessage`, `ToolResultsBatch`,
+/// `MountFile` and `SetEffort` (which prefills an effort message once the system prompt is in). `PackNow`/`SetTemp` do not
+/// use the foreground state, and `SetBackend`/`ClearSession` rebuild it (`FgState::clear` lifts the flag).
+fn refuse_after_gpu_failure(fg: &FgState, cmd: &WorkerCmd, evt_tx: &Sender<WorkerEvent>) -> bool {
+    let what = match cmd {
+        WorkerCmd::UserMessage { .. } => "message",
+        WorkerCmd::ToolResultsBatch { .. } => "tool results",
+        WorkerCmd::MountFile { .. } => "mount",
+        WorkerCmd::SetEffort(_) => "effort change",
+        _ => return false,
+    };
+    if !fg.gpu_failed {
+        return false;
+    }
+    let _ = evt_tx.send(WorkerEvent::Error(format!(
+        "{what} not sent: the GPU failed earlier and the context is unreliable. Run /clear to start a fresh session."
+    )));
+    true
+}
+
+/// Report a failed shadow pack: one `Error` naming the file, then silence until a pack succeeds (`reported`), so a
+/// persistent failure does not raise one error per workspace file. The packer works on a backed-up copy of the foreground
+/// state (dense) or on scratch outside it (sparse), and waits every chunk, so a failure here leaves the foreground session
+/// intact and `fg.gpu_failed` stays as it was.
+fn report_pack_failure(evt_tx: &Sender<WorkerEvent>, rel_path: &str, err: &str, reported: &mut bool) {
+    if *reported {
+        return;
+    }
+    *reported = true;
+    let _ = evt_tx.send(WorkerEvent::Error(format!(
+        "shadow .ikv pack of {rel_path} failed: {err}. Further pack failures are recorded in the manifest without a message."
+    )));
+}
+
 /// Prefill `toks` (preceded by any pending sampled token) at `fg.pos`, advancing `fg.pos`.
 /// If `logits_end` is true, computes logits / argmax for the last token.
 #[allow(clippy::too_many_arguments)]
@@ -530,45 +581,56 @@ fn fg_prefill(
                 sb.pool.cfg.max_ctx
             ));
         }
-        let mut out_first: Option<PrefillFirst> = None;
-        let use_chunk = all.len() >= 16
-            && sb.pool.cfg.chunk_cap >= 64
-            && std::env::var("INK_KV256K_NO_CHUNK_PF").is_err();
-        if use_chunk {
-            let bulk_len = if logits_end { all.len() - 1 } else { all.len() };
-            if bulk_len > 0 {
-                sb.pool
-                    .prefill_append_chunked(&mut sb.sess, &all[..bulk_len], sb.pool.cfg.chunk_cap)?;
-            }
-            if logits_end {
-                let last_t = all[all.len() - 1];
-                if temp <= 0.0 {
-                    let pred = sb.pool.step_one(&mut sb.sess, last_t, true)?;
-                    out_first = Some(PrefillFirst::Greedy(pred));
-                } else {
-                    sb.sess.next_tok = last_t;
-                    let logits = sb.pool.step_single_logits(&mut sb.sess)?;
-                    out_first = Some(PrefillFirst::Logits(logits));
+        // Any pool error past the window check may leave `sb.sess.pos` ahead of `fg.pos`: latch `gpu_failed`.
+        let pooled = (|| -> Result<Option<PrefillFirst>, String> {
+            let mut out_first: Option<PrefillFirst> = None;
+            let use_chunk = all.len() >= 16
+                && sb.pool.cfg.chunk_cap >= 64
+                && std::env::var("INK_KV256K_NO_CHUNK_PF").is_err();
+            if use_chunk {
+                let bulk_len = if logits_end { all.len() - 1 } else { all.len() };
+                if bulk_len > 0 {
+                    sb.pool
+                        .prefill_append_chunked(&mut sb.sess, &all[..bulk_len], sb.pool.cfg.chunk_cap)?;
                 }
-            }
-        } else {
-            let last_idx = all.len() - 1;
-            for (i, &t) in all.iter().enumerate() {
-                let is_last = i == last_idx;
-                if is_last && logits_end {
+                if logits_end {
+                    let last_t = all[all.len() - 1];
                     if temp <= 0.0 {
-                        let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                        let pred = sb.pool.step_one(&mut sb.sess, last_t, true)?;
                         out_first = Some(PrefillFirst::Greedy(pred));
                     } else {
-                        sb.sess.next_tok = t;
+                        sb.sess.next_tok = last_t;
                         let logits = sb.pool.step_single_logits(&mut sb.sess)?;
                         out_first = Some(PrefillFirst::Logits(logits));
                     }
-                } else {
-                    sb.pool.step_one(&mut sb.sess, t, false)?;
+                }
+            } else {
+                let last_idx = all.len() - 1;
+                for (i, &t) in all.iter().enumerate() {
+                    let is_last = i == last_idx;
+                    if is_last && logits_end {
+                        if temp <= 0.0 {
+                            let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                            out_first = Some(PrefillFirst::Greedy(pred));
+                        } else {
+                            sb.sess.next_tok = t;
+                            let logits = sb.pool.step_single_logits(&mut sb.sess)?;
+                            out_first = Some(PrefillFirst::Logits(logits));
+                        }
+                    } else {
+                        sb.pool.step_one(&mut sb.sess, t, false)?;
+                    }
                 }
             }
-        }
+            Ok(out_first)
+        })();
+        let out_first = match pooled {
+            Ok(o) => o,
+            Err(e) => {
+                fg.gpu_failed = true;
+                return Err(e);
+            }
+        };
         fg.pos = sb.sess.pos;
         let new_non_pending = all.len().saturating_sub(pending_added);
         if is_sys {
@@ -593,7 +655,7 @@ fn fg_prefill(
     if all.len() == 1 {
         // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
         let cb = eng.step(fg.pos, logits_end, need_argmax);
-        wait_step_checked(eng, &cb).map_err(|m| gpu_failure("prefill", &m))?;
+        wait_step_checked(eng, &cb).map_err(|m| fg_gpu_failure(fg, "prefill", &m))?;
     } else {
         eng.ensure_batch(all.len().min(eng.chunk));
         let mut p0 = fg.pos;
@@ -618,10 +680,10 @@ fn fg_prefill(
             p0 += t;
         }
         if let Some(cb) = last {
-            wait_step_checked(eng, &cb).map_err(|m| gpu_failure("prefill", &m))?;
+            wait_step_checked(eng, &cb).map_err(|m| fg_gpu_failure(fg, "prefill", &m))?;
         }
         if let Some(m) = log.check() {
-            return Err(gpu_failure("prefill", &m));
+            return Err(fg_gpu_failure(fg, "prefill", &m));
         }
     }
     fg.pos = end;
@@ -669,7 +731,7 @@ fn ensure_system_initialized(
             if let Err(m) = cb.wait_check() {
                 eng.release_batch();
                 eng.tail.set(prev_tail);
-                return Err(gpu_failure("system prompt prefill", &m));
+                return Err(fg_gpu_failure(fg, "system prompt prefill", &m));
             }
             p0 += t;
         }
@@ -954,6 +1016,7 @@ impl StreamDecoder {
 fn fail_generation(fg: &mut FgState, evt_tx: &Sender<WorkerEvent>, n: usize, msg: &str) {
     fg.pending = None;
     fg.needs_close_model = true;
+    fg.gpu_failed = true;
     fg.telemetry.generated_tok += n;
     let _ = evt_tx.send(WorkerEvent::Error(gpu_failure(
         &format!("generation (after {n} token(s); partial output discarded)"),
@@ -1073,7 +1136,11 @@ fn fg_generate(
                     stop = tok == eos || cancelled || n >= max_gen || ctx_left(fg.pos) < 3;
                 }
                 Err(e) => {
-                    let _ = evt_tx.send(WorkerEvent::Error(format!("Kv256k step error: {e}")));
+                    // the failed step may have advanced the session past `fg.pos`
+                    fg.gpu_failed = true;
+                    let _ = evt_tx.send(WorkerEvent::Error(format!(
+                        "Kv256k step error: {e}. The context is no longer reliable; run /clear."
+                    )));
                     break;
                 }
             }
@@ -1306,6 +1373,7 @@ fn run_worker_thread(
     };
 
     let mut force_pack_burst = false;
+    let mut pack_failure_reported = false;
     let mut pending_cmd: Option<WorkerCmd> = None;
 
     loop {
@@ -1315,6 +1383,9 @@ fn run_worker_thread(
         let mut handled_cmd = false;
         while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
             handled_cmd = true;
+            if refuse_after_gpu_failure(&fg, &cmd, &evt_tx) {
+                continue;
+            }
             match cmd {
                 WorkerCmd::Shutdown => {
                     fg.backup = None;
@@ -2120,6 +2191,7 @@ fn run_worker_thread(
                 // Loop immediately so foreground command runs in < 200 ms!
             }
             Ok(PackOutcome::Done(metrics)) => {
+                pack_failure_reported = false;
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_fresh(
                         &entry.rel_path,
@@ -2143,6 +2215,7 @@ fn run_worker_thread(
                 }
             }
             Err(e) => {
+                report_pack_failure(&evt_tx, &entry.rel_path, &e, &mut pack_failure_reported);
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_error(&entry.rel_path, e);
                 }
@@ -2258,6 +2331,105 @@ mod gpu_failure_tests {
         assert_eq!(fg.pending, None);
         assert!(fg.needs_close_model);
         assert_eq!(fg.telemetry.generated_tok, 3);
+        assert!(fg.gpu_failed, "a failed generation latches the sticky flag");
+    }
+
+    fn refused_cmds() -> Vec<WorkerCmd> {
+        vec![
+            WorkerCmd::UserMessage { text: "hi".to_string() },
+            WorkerCmd::ToolResultsBatch { items: Vec::new() },
+            WorkerCmd::MountFile {
+                rel_path: "a.rs".to_string(),
+                abs_path: PathBuf::from("/nonexistent/a.rs"),
+                ikv_path: None,
+            },
+            WorkerCmd::SetEffort(0.9),
+        ]
+    }
+
+    /// While the flag is set, each foreground command yields exactly one `Error` (GPU failed, run /clear) and the guard
+    /// leaves the foreground state untouched.
+    #[test]
+    fn commands_refuse_while_gpu_failed() {
+        for cmd in refused_cmds() {
+            let (tx, rx) = mpsc::channel();
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            fg.pos = 10;
+            fg.pending = Some(7);
+            fg.initialized = true;
+            fg.gpu_failed = true;
+            let label = format!("{cmd:?}");
+            assert!(refuse_after_gpu_failure(&fg, &cmd, &tx), "not refused: {label}");
+            drop(tx);
+            let evs: Vec<WorkerEvent> = rx.iter().collect();
+            assert_eq!(evs.len(), 1, "exactly one event for {label}");
+            match &evs[0] {
+                WorkerEvent::Error(m) => {
+                    assert!(m.contains("GPU failed") && m.contains("unreliable") && m.contains("/clear"), "{m}");
+                }
+                _ => panic!("expected WorkerEvent::Error for {label}"),
+            }
+            assert_eq!((fg.pos, fg.pending, fg.effort, fg.needs_close_model), (10, Some(7), 0.5, false), "{label}");
+            assert!(fg.gpu_failed && fg.initialized);
+        }
+    }
+
+    /// With no failure the guard is silent for every command; commands that do not use the foreground state, or that rebuild
+    /// it, are never refused.
+    #[test]
+    fn commands_pass_the_guard_unless_gpu_failed() {
+        let (tx, rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        for cmd in refused_cmds() {
+            assert!(!refuse_after_gpu_failure(&fg, &cmd, &tx));
+        }
+        fg.gpu_failed = true;
+        for cmd in [
+            WorkerCmd::PackNow,
+            WorkerCmd::SetTemp(0.0),
+            WorkerCmd::SetBackend(None),
+            WorkerCmd::ClearSession,
+            WorkerCmd::Shutdown,
+        ] {
+            assert!(!refuse_after_gpu_failure(&fg, &cmd, &tx), "{cmd:?}");
+        }
+        drop(tx);
+        assert_eq!(rx.iter().count(), 0, "no events from passing commands");
+    }
+
+    /// `clear()` (also what `SetBackend` calls, via `reset_state`) lifts the flag, so the next turn is accepted.
+    #[test]
+    fn clear_lifts_the_gpu_failed_flag() {
+        let (tx, _rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fail_generation(&mut fg, &tx, 1, "boom");
+        assert!(fg.gpu_failed);
+        fg.reset_state();
+        assert!(!fg.gpu_failed);
+        let cmd = WorkerCmd::UserMessage { text: "hi".to_string() };
+        assert!(!refuse_after_gpu_failure(&fg, &cmd, &tx));
+    }
+
+    /// A failed shadow pack raises one `Error` naming the file, then stays quiet until a pack succeeds again.
+    #[test]
+    fn shadow_pack_failure_sends_an_error_naming_the_file() {
+        let (tx, rx) = mpsc::channel();
+        let mut reported = false;
+        report_pack_failure(&tx, "src/a.rs", "Metal command buffer failed", &mut reported);
+        report_pack_failure(&tx, "src/b.rs", "Metal command buffer failed", &mut reported);
+        assert!(reported);
+        reported = false; // a later successful pack resets it
+        report_pack_failure(&tx, "src/c.rs", "disk full", &mut reported);
+        drop(tx);
+        let evs: Vec<WorkerEvent> = rx.iter().collect();
+        assert_eq!(evs.len(), 2);
+        match (&evs[0], &evs[1]) {
+            (WorkerEvent::Error(a), WorkerEvent::Error(c)) => {
+                assert!(a.contains("src/a.rs") && a.contains("Metal command buffer failed"), "{a}");
+                assert!(c.contains("src/c.rs") && c.contains("disk full"), "{c}");
+            }
+            _ => panic!("expected two WorkerEvent::Error"),
+        }
     }
 }
 
