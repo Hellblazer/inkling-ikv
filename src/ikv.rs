@@ -2760,7 +2760,9 @@ pub(crate) fn stitch_ikv_into_kv256k(
     //    Tiered-SWA graduation, and FP16 CS rotation!)
     // Steps 1-3 only fill `eng` scratch. From here the session is written (conv-state slot, page lists) and the page
     // allocations that can fail run before `sess.pos` moves, so an error leaves it half-appended.
-    pool.append_fp16_kv_from_engine(sess, 0, f_len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
+    // Checked call (bead xf53): a failure poisons `sess` and is returned as `touched`; the worker latches `gpu_failed` and
+    // `/clear` runs `reset_session`. Only the TUI worker reaches this function, so the checked call is unconditional.
+    pool.append_fp16_kv_from_engine_checked(sess, 0, f_len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
 
     // 5. Immediately release transient dense FP16 scratch!
     eng.shrink_kv();
@@ -3094,9 +3096,9 @@ pub fn stitch_ikv_slice_kv256k(
         }
         disk_bytes_read += cart.mount_cs_into_engine(eng)?;
         // Steps up to here only fill `eng` scratch; the append writes the session and can fail before `sess.pos` moves.
-        pool.append_fp16_kv_from_engine(sess, 0, len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
+        pool.append_fp16_kv_from_engine_checked(sess, 0, len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
     } else {
-        pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false).map_err(StitchErr::touched)?;
+        pool.append_fp16_kv_from_engine_checked(sess, 0, len, 0, 0, false).map_err(StitchErr::touched)?;
         if let Some(cs_slot) = sess.cs_slot {
             // The slice is already appended, so a failure here may leave the session's CS slot part-zeroed: `touched`.
             // Only the TUI worker reaches this function (`fg_stitch_ikv_slice`), so the checked call is unconditional.
