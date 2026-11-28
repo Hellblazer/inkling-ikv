@@ -21,6 +21,7 @@
 //!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
 
 use inkling::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
+use inkling::metal::CmdBufWait;
 use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -1632,7 +1633,7 @@ pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: 
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0 + off, t, logits_end && (off + t == toks.len()), false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         off += t;
     }
 }
@@ -1775,7 +1776,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, off, t, false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             off += t;
         }
     }
@@ -1793,7 +1794,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p_len + off, t, false, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         off += t;
         on_progress(off, n_toks);
     }
@@ -3450,7 +3451,7 @@ fn eval_stitched_against_gt(
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect()
         };
         let kl = kl_div(&gt_logits[step], &lg);
@@ -3477,7 +3478,7 @@ fn eval_stitched_against_gt(
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         cur_tok = argmax(eng.logits()) as u32;
         gen_toks.push(cur_tok);
     }
@@ -3559,7 +3560,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let raw = eng.logits().to_vec();
         let sc: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
@@ -3586,7 +3587,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let raw = eng.logits();
         let sc: Vec<f32> = raw.iter().map(|&x| softcap(x, eng.softcap)).collect();
@@ -3754,7 +3755,7 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, pos, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
         let sc: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         let tok = argmax(&sc) as u32;

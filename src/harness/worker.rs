@@ -18,6 +18,7 @@ use crate::ikv::{
     stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
 };
 use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use inkling::metal::{CmdBufWait, CmdLog};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
@@ -577,11 +578,14 @@ fn fg_prefill(
     if all.len() == 1 {
         // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
         eng.step(fg.pos, logits_end, need_argmax)
-            .waitUntilCompleted();
+            .wait_ok();
     } else {
         eng.ensure_batch(all.len().min(eng.chunk));
         let mut p0 = fg.pos;
         let mut last = None;
+        // Chunks are committed back to back and only the last is waited (a pipeline). The queue is in order, so once the
+        // last completes the earlier ones have too; the log reads their status then, without adding a wait per chunk.
+        let log = CmdLog::default();
         while p0 < end {
             let t = (end - p0).min(eng.chunk);
             let cb = eng.gpu.cmd();
@@ -594,12 +598,14 @@ fn fg_prefill(
                 need_argmax && at_end,
             );
             cb.commit();
+            log.push(&cb);
             last = Some(cb);
             p0 += t;
         }
         if let Some(cb) = last {
-            cb.waitUntilCompleted();
+            cb.wait_ok();
         }
+        log.check_ok();
     }
     fg.pos = end;
     let new_non_pending = all.len().saturating_sub(pending_added);
@@ -643,7 +649,7 @@ fn ensure_system_initialized(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, p0, t, false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             p0 += t;
         }
         eng.release_batch();
@@ -1052,14 +1058,14 @@ fn fg_generate(
                     let pos = inflight.back().unwrap().0 + 1;
                     if pos >= eng.gen_capacity() {
                         for (_, cb) in inflight.iter() {
-                            cb.waitUntilCompleted();
+                            cb.wait_ok();
                         }
                         eng.gen_reserve(pos);
                     }
                     inflight.push_back((pos, eng.step(pos, true, true)));
                 }
                 let (pos, cb) = inflight.pop_front().unwrap();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 fg.pos = pos + 1;
                 tok = eng.token_at(pos + 1);
                 n += 1;
@@ -1071,7 +1077,7 @@ fn fg_generate(
                 if stop {
                     match inflight.pop_front() {
                         Some((p2, cb2)) => {
-                            cb2.waitUntilCompleted();
+                            cb2.wait_ok();
                             fg.pos = p2 + 1;
                             fg.pending = None;
                         }
@@ -1087,7 +1093,7 @@ fn fg_generate(
         while !stop {
             eng.set_tokens(fg.pos, &[tok]);
             eng.gen_reserve(fg.pos);
-            eng.step(fg.pos, true, false).waitUntilCompleted();
+            eng.step(fg.pos, true, false).wait_ok();
             fg.pos += 1;
             tok = sampler.sample(eng.logits());
             n += 1;
@@ -2335,7 +2341,7 @@ mod gpu_verify_tests {
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, p0, t, false, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             p0 += t;
         }
         let prefix_snap = eng.snapshot();
@@ -2345,7 +2351,7 @@ mod gpu_verify_tests {
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, n_prefix, n_append, true, false);
         cb.commit();
-        cb.waitUntilCompleted();
+        cb.wait_ok();
         let mut dense_logits: Vec<Vec<f32>> = Vec::with_capacity(eval_steps);
         let mut ref_toks: Vec<u32> = Vec::with_capacity(eval_steps);
         let lg0: Vec<f32> = eng
@@ -2362,7 +2368,7 @@ mod gpu_verify_tests {
             let cb = eng.gpu.cmd();
             eng.encode_step(&cb, n_prefix + n_append + i - 1, true, false);
             cb.commit();
-            cb.waitUntilCompleted();
+            cb.wait_ok();
             let lg: Vec<f32> = eng
                 .logits()
                 .iter()
@@ -2623,7 +2629,7 @@ mod gpu_verify_tests {
                 let cb = eng.gpu.cmd();
                 eng.encode_prefill(&cb, sp0, t, false, false);
                 cb.commit();
-                cb.waitUntilCompleted();
+                cb.wait_ok();
                 sp0 += t;
             }
             eng.release_batch();
@@ -2917,7 +2923,7 @@ mod gpu_verify_tests {
                     let cb = eng.gpu.cmd();
                     eng.encode_step(&cb, pos + step - 1, true, false);
                     cb.commit();
-                    cb.waitUntilCompleted();
+                    cb.wait_ok();
                 }
                 let lg: Vec<f32> = eng
                     .logits()

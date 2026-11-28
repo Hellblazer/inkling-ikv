@@ -19,6 +19,7 @@ use crate::ikv::{
     TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
 };
 use inkling::engine::{Engine, EXT};
+use inkling::metal::CmdBufWait;
 use inkling::kv256k::{
     proc_phys_footprint_bytes, DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession,
 };
@@ -1018,7 +1019,7 @@ fn kv256k_step_one(pool: &mut Kv256kPool, sess: &mut Kv256kSession, tok_in: u32)
     let (cb, pinned) =
         pool.upload_and_encode_decode_step(std::slice::from_mut(sess), 0, 0, 1, 0)?;
     cb.commit();
-    cb.waitUntilCompleted();
+    cb.wait_ok();
     pool.unpin_pids(&pinned);
     let pred = unsafe { *(pool.toks[1].contents().as_ptr() as *const i32) } as u32;
     sess.pos += 1;
