@@ -530,14 +530,12 @@ enum PrefillFirst {
     DenseEngine(u32),
 }
 
-/// Wait for a step's final command buffer and check it, then the `--kv-disk` intermediate buffers (`Engine::wait_step`).
-/// Returns the failure text for the final buffer instead of aborting: this runs on the TUI worker thread, where `fatal()`
-/// skips the terminal restore (tui.rs panic hook only) and can orphan a running tool child. The intermediate-buffer check
-/// still aborts, but `--kv-disk` is never set in this binary (nothing writes `KV_DISK`), so it cannot fire here.
+/// Wait for a step's final command buffer and check it, then the `--kv-disk` intermediate buffers (`Engine::wait_step_check`).
+/// Returns the failure text instead of aborting: this runs on the TUI worker thread, where `fatal()` skips the terminal
+/// restore (tui.rs panic hook only) and can orphan a running tool child. The engine call also leaves the GPU quiescent on
+/// `Err`, so the worker can send the error and wait for `/clear`.
 fn wait_step_checked(eng: &Engine, cb: &CmdBuf) -> Result<(), String> {
-    cb.wait_check()?;
-    eng.wait_step(cb);
-    Ok(())
+    eng.wait_step_check(cb)
 }
 
 /// Error text for a failed GPU wait on the worker: names what stopped and that the context cannot be trusted afterwards.
@@ -651,16 +649,16 @@ fn fg_prefill(
                 let bulk_len = if logits_end { all.len() - 1 } else { all.len() };
                 if bulk_len > 0 {
                     sb.pool
-                        .prefill_append_chunked(&mut sb.sess, &all[..bulk_len], sb.pool.cfg.chunk_cap)?;
+                        .prefill_append_chunked_checked(&mut sb.sess, &all[..bulk_len], sb.pool.cfg.chunk_cap)?;
                 }
                 if logits_end {
                     let last_t = all[all.len() - 1];
                     if temp <= 0.0 {
-                        let pred = sb.pool.step_one(&mut sb.sess, last_t, true)?;
+                        let pred = sb.pool.step_one_checked(&mut sb.sess, last_t, true)?;
                         out_first = Some(PrefillFirst::Greedy(pred));
                     } else {
                         sb.sess.next_tok = last_t;
-                        let logits = sb.pool.step_single_logits(&mut sb.sess)?;
+                        let logits = sb.pool.step_single_logits_checked(&mut sb.sess)?;
                         out_first = Some(PrefillFirst::Logits(logits));
                     }
                 }
@@ -670,15 +668,15 @@ fn fg_prefill(
                     let is_last = i == last_idx;
                     if is_last && logits_end {
                         if temp <= 0.0 {
-                            let pred = sb.pool.step_one(&mut sb.sess, t, true)?;
+                            let pred = sb.pool.step_one_checked(&mut sb.sess, t, true)?;
                             out_first = Some(PrefillFirst::Greedy(pred));
                         } else {
                             sb.sess.next_tok = t;
-                            let logits = sb.pool.step_single_logits(&mut sb.sess)?;
+                            let logits = sb.pool.step_single_logits_checked(&mut sb.sess)?;
                             out_first = Some(PrefillFirst::Logits(logits));
                         }
                     } else {
-                        sb.pool.step_one(&mut sb.sess, t, false)?;
+                        sb.pool.step_one_checked(&mut sb.sess, t, false)?;
                     }
                 }
             }
@@ -735,7 +733,8 @@ fn fg_prefill(
         if let Some(cb) = last {
             wait_step_checked(eng, &cb).map_err(|m| fg_gpu_failure(fg, "prefill", &m))?;
         }
-        if let Some(m) = log.check() {
+        // The last buffer was waited and the log is dropped here: nothing may still be pending (`check_final`).
+        if let Some(m) = log.check_final() {
             return Err(fg_gpu_failure(fg, "prefill", &m));
         }
     }
@@ -791,9 +790,14 @@ fn ensure_system_initialized(
         eng.release_batch();
         eng.tail.set(prev_tail);
 
-        sb.pool.calibrate_dc_mean_from_engine(sys_toks.len());
+        // A pool error latches `gpu_failed`: a failed load leaves `sb.sess` poisoned (and partly attached) until `/clear`
+        // runs `reset_session`. A failed calibration leaves the pool as it was, but the engine scratch was reset above.
         sb.pool
-            .load_session_from_engine(&mut sb.sess, sys_toks.len(), 0)?;
+            .calibrate_dc_mean_from_engine_checked(sys_toks.len())
+            .map_err(|m| fg_gpu_failure(fg, "system prompt calibration", &m))?;
+        sb.pool
+            .load_session_from_engine_checked(&mut sb.sess, sys_toks.len(), 0)
+            .map_err(|m| fg_gpu_failure(fg, "system prompt load", &m))?;
         eng.shrink_kv();
 
         // Pin the head (first 2 pages) and tail (last 2 pages) of the system prompt, capped at half of Top-K.
@@ -1173,11 +1177,11 @@ fn fg_generate(
     if let Some(sb) = sparse.as_deref_mut() {
         while !stop {
             let next_res = if sampler.greedy() {
-                sb.pool.step_one(&mut sb.sess, tok, true)
+                sb.pool.step_one_checked(&mut sb.sess, tok, true)
             } else {
                 sb.sess.next_tok = tok;
                 sb.pool
-                    .step_single_logits(&mut sb.sess)
+                    .step_single_logits_checked(&mut sb.sess)
                     .map(|lg| sampler.sample(&lg))
             };
             match next_res {
@@ -2679,6 +2683,100 @@ mod gpu_failure_tests {
         let evs: Vec<WorkerEvent> = rx.iter().collect();
         assert_eq!(evs.len(), 1);
         assert!(matches!(evs[0], WorkerEvent::Error(_)) && fg.gpu_failed);
+    }
+
+    /// Scope: the production code of this file (worker.rs, only reached from the worker thread) may not call an engine wait
+    /// or a pool step that aborts on a Metal failure: `fatal()` skips the terminal restore. It does not read the ikv.rs
+    /// helpers the worker calls (`ikv_zero_cs_slots_is_checked` covers the one pool call there that has a checked variant),
+    /// and the batch commands live in other files and keep the aborting calls. Known remaining abort:
+    /// `Kv256kPool::append_fp16_kv_from_engine` (ikv.rs stitch helpers) has no checked variant yet (bead xf53), so it is not
+    /// banned here.
+    #[test]
+    fn worker_has_no_aborting_engine_or_pool_calls() {
+        let src = prod_src();
+        for bad in [
+            "eng.wait_step(",
+            ".wait_ok(",
+            ".check_ok(",
+            ".check_final_ok(",
+            ".step_one(",
+            ".step_single_logits(",
+            ".prefill_append_chunked(",
+            ".load_session_from_engine(",
+            ".calibrate_dc_mean_from_engine(",
+        ] {
+            assert!(!src.contains(bad), "the TUI worker calls the aborting {bad}");
+        }
+        for (good, n) in [
+            (".step_one_checked(", 4),
+            (".step_single_logits_checked(", 3),
+            (".prefill_append_chunked_checked(", 1),
+            (".load_session_from_engine_checked(", 1),
+            (".calibrate_dc_mean_from_engine_checked(", 1),
+        ] {
+            assert_eq!(src.matches(good).count(), n, "{good}");
+        }
+    }
+
+    /// The sparse `.ikv` slice stitch is reached only from the TUI worker (`fg_stitch_ikv_slice`), so its CS-slot zeroing
+    /// must be the checked call, with the failure reported as `touched` (the slice is already appended by then).
+    #[test]
+    fn ikv_zero_cs_slots_is_checked() {
+        let ikv = include_str!("../ikv.rs");
+        let ikv = &ikv[..ikv.find("#[cfg(test)]").expect("test module")];
+        assert!(!ikv.contains(".zero_cs_slots("), "ikv.rs calls the aborting zero_cs_slots");
+        let f = between(ikv, "pub fn stitch_ikv_slice_kv256k(", "// ====");
+        let stmt = between(f, "zero_cs_slots_checked(", ";");
+        assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
+    }
+
+    /// The helper every dense wait goes through waits the final buffer and the `--kv-disk` intermediates with one checking
+    /// call; it must not go back to `wait_check` followed by the aborting `wait_step`.
+    #[test]
+    fn wait_step_checked_uses_the_checking_engine_wait() {
+        let src = prod_src();
+        let f = between(src, "fn wait_step_checked(", "/// Error text for a failed GPU wait");
+        assert!(f.contains("eng.wait_step_check(cb)"), "{f}");
+        assert!(!f.contains("wait_step(") && !f.contains("wait_check"), "{f}");
+    }
+
+    /// The sparse system-prompt load: the DC-mean calibration and the session load are checked, and an `Err` from either
+    /// latches `gpu_failed` through `fg_gpu_failure` (so the failed init is refused until `/clear`).
+    #[test]
+    fn system_init_pool_calls_are_checked_and_latch() {
+        let src = prod_src();
+        let f = between(src, "fn ensure_system_initialized(", "/// Mount an `.ikv` cartridge");
+        for call in ["calibrate_dc_mean_from_engine_checked(", "load_session_from_engine_checked("] {
+            // Each call's own statement (up to its `;`), which holds its `map_err` closure and nothing of the next call.
+            let stmt = between(f, call, ";");
+            assert!(stmt.contains(".map_err(|m| fg_gpu_failure(fg,"), "{call} Err must latch: {stmt}");
+        }
+    }
+
+    /// The chunked dense prefill waits only the last buffer and then drops its log, so it reads the log with `check_final`
+    /// (a buffer still pending is a failure there, not silently dropped).
+    #[test]
+    fn chunked_prefill_reads_its_log_with_check_final() {
+        let src = prod_src();
+        let f = between(src, "fn fg_prefill(", "fn ensure_system_initialized");
+        assert!(f.contains("log.check_final()"), "{f}");
+        assert!(!f.contains("log.check()"), "{f}");
+    }
+
+    /// `/clear` fully recovers a poisoned sparse session: `ClearSession` runs `reset_session` (which clears the poison and
+    /// frees what the failed call left attached) before `fg.clear` lifts `gpu_failed`; the switch to the dense backend does
+    /// the same; the switch to sparse builds a fresh session.
+    #[test]
+    fn clear_resets_the_sparse_session_before_lifting_the_flag() {
+        let src = prod_src();
+        let c = between(src, "WorkerCmd::ClearSession =>", "WorkerCmd::MountFile");
+        let r = c.find("sb.pool.reset_session(&mut sb.sess)").expect("ClearSession resets the sparse session");
+        let dc = c.find("sb.pool.clear_dc_mean()").expect("ClearSession drops the DC mean");
+        assert!(r < dc && dc < c.find("fg.clear(&eng)").expect("clear"), "{c}");
+        let d = between(src, "if let Some(mut sb) = sparse.take()", "let new_ctx = eng.max_ctx;");
+        assert!(d.find("reset_session(&mut sb.sess)").expect("dense switch resets") < d.find("fg.clear(&eng)").expect("clear"), "{d}");
+        let sparse_on = between(src, "} else if want_sparse {", "} else {\n                        if let Some(mut sb)");
+        assert!(sparse_on.contains("init_sparse_backend("), "{sparse_on}");
     }
 }
 

@@ -3098,7 +3098,9 @@ pub fn stitch_ikv_slice_kv256k(
     } else {
         pool.append_fp16_kv_from_engine(sess, 0, len, 0, 0, false).map_err(StitchErr::touched)?;
         if let Some(cs_slot) = sess.cs_slot {
-            pool.zero_cs_slots(&[cs_slot]);
+            // The slice is already appended, so a failure here may leave the session's CS slot part-zeroed: `touched`.
+            // Only the TUI worker reaches this function (`fg_stitch_ikv_slice`), so the checked call is unconditional.
+            pool.zero_cs_slots_checked(&[cs_slot]).map_err(StitchErr::touched)?;
         }
     }
 
