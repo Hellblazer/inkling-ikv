@@ -136,7 +136,7 @@ fn detector_ignores_comments_and_checked_waits() {
         format!("// cb.{n}();"),
         format!("    /// docs mention {n}"),
         format!("cb.wait_ok(); // {n}"),
-        format!("let s = \"// x\"; cb.wait_ok();"),
+        format!("let s = \"// x\"; cb.wait_ok(); // {n}"),
         "cb.wait_check()?;".to_string(),
         "log.check_ok();".to_string(),
     ];
