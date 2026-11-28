@@ -2688,9 +2688,9 @@ mod gpu_failure_tests {
     /// Scope: the production code of this file (worker.rs, only reached from the worker thread) may not call an engine wait
     /// or a pool step that aborts on a Metal failure: `fatal()` skips the terminal restore. It does not read the ikv.rs
     /// helpers the worker calls (`ikv_zero_cs_slots_is_checked` covers the one pool call there that has a checked variant),
-    /// and the batch commands live in other files and keep the aborting calls. Known remaining abort:
-    /// `Kv256kPool::append_fp16_kv_from_engine` (ikv.rs stitch helpers) has no checked variant yet (bead xf53), so it is not
-    /// banned here.
+    /// and the batch commands live in other files and keep the aborting calls. The ikv.rs stitch helpers are guarded by
+    /// `ikv_zero_cs_slots_is_checked` (`zero_cs_slots`, and `append_fp16_kv_from_engine` since bead xf53); no known abort
+    /// remains on the sparse TUI paths.
     #[test]
     fn worker_has_no_aborting_engine_or_pool_calls() {
         let src = prod_src();
@@ -2719,12 +2719,22 @@ mod gpu_failure_tests {
     }
 
     /// The sparse `.ikv` slice stitch is reached only from the TUI worker (`fg_stitch_ikv_slice`), so its CS-slot zeroing
-    /// must be the checked call, with the failure reported as `touched` (the slice is already appended by then).
+    /// must be the checked call, with the failure reported as `touched` (the slice is already appended by then). The same
+    /// holds for the pool append in both sparse stitch helpers (`stitch_ikv_into_kv256k`, used by `/mount` and the
+    /// `MountIkv` tool, and `stitch_ikv_slice_kv256k`; bead xf53): three checked calls, each reported as `touched`, and
+    /// no aborting `append_fp16_kv_from_engine(` anywhere in ikv.rs production code (no batch command calls it).
     #[test]
     fn ikv_zero_cs_slots_is_checked() {
         let ikv = include_str!("../ikv.rs");
         let ikv = &ikv[..ikv.find("#[cfg(test)]").expect("test module")];
         assert!(!ikv.contains(".zero_cs_slots("), "ikv.rs calls the aborting zero_cs_slots");
+        assert!(!ikv.contains(".append_fp16_kv_from_engine("), "ikv.rs calls the aborting append_fp16_kv_from_engine");
+        let checked = ".append_fp16_kv_from_engine_checked(";
+        assert_eq!(ikv.matches(checked).count(), 3, "the three sparse stitch appends are checked");
+        for (i, _) in ikv.match_indices(checked) {
+            let stmt = &ikv[i..i + ikv[i..].find(';').expect("statement end")];
+            assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
+        }
         let f = between(ikv, "pub fn stitch_ikv_slice_kv256k(", "// ====");
         let stmt = between(f, "zero_cs_slots_checked(", ";");
         assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
