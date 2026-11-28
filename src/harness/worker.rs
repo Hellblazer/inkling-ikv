@@ -15,10 +15,10 @@ use crate::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
 use crate::ikv::{
     self, format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
     pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
-    stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
+    stitch_ikv_slice_kv256k, stitch_mounted_ikvs_checked, MountedIkv, PackOutcome, SliceStitchStats,
 };
 use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::metal::{CmdBufWait, CmdLog};
+use inkling::metal::{CmdBuf, CmdBufWait, CmdLog};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
@@ -488,6 +488,21 @@ enum PrefillFirst {
     DenseEngine(u32),
 }
 
+/// Wait for a step's final command buffer and check it, then the `--kv-disk` intermediate buffers (`Engine::wait_step`).
+/// Returns the failure text for the final buffer instead of aborting: this runs on the TUI worker thread, where `fatal()`
+/// skips the terminal restore (tui.rs panic hook only) and can orphan a running tool child. The intermediate-buffer check
+/// still aborts, but `--kv-disk` is never set in this binary (nothing writes `KV_DISK`), so it cannot fire here.
+fn wait_step_checked(eng: &Engine, cb: &CmdBuf) -> Result<(), String> {
+    cb.wait_check()?;
+    eng.wait_step(cb);
+    Ok(())
+}
+
+/// Error text for a failed GPU wait on the worker: names what stopped and that the context cannot be trusted afterwards.
+fn gpu_failure(what: &str, msg: &str) -> String {
+    format!("{what} stopped: {msg}. The context is no longer reliable; run /clear.")
+}
+
 /// Prefill `toks` (preceded by any pending sampled token) at `fg.pos`, advancing `fg.pos`.
 /// If `logits_end` is true, computes logits / argmax for the last token.
 #[allow(clippy::too_many_arguments)]
@@ -577,8 +592,8 @@ fn fg_prefill(
     let need_argmax = logits_end && temp <= 0.0;
     if all.len() == 1 {
         // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
-        eng.step(fg.pos, logits_end, need_argmax)
-            .wait_ok();
+        let cb = eng.step(fg.pos, logits_end, need_argmax);
+        wait_step_checked(eng, &cb).map_err(|m| gpu_failure("prefill", &m))?;
     } else {
         eng.ensure_batch(all.len().min(eng.chunk));
         let mut p0 = fg.pos;
@@ -603,9 +618,11 @@ fn fg_prefill(
             p0 += t;
         }
         if let Some(cb) = last {
-            cb.wait_ok();
+            wait_step_checked(eng, &cb).map_err(|m| gpu_failure("prefill", &m))?;
         }
-        log.check_ok();
+        if let Some(m) = log.check() {
+            return Err(gpu_failure("prefill", &m));
+        }
     }
     fg.pos = end;
     let new_non_pending = all.len().saturating_sub(pending_added);
@@ -649,7 +666,11 @@ fn ensure_system_initialized(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, p0, t, false, false);
             cb.commit();
-            cb.wait_ok();
+            if let Err(m) = cb.wait_check() {
+                eng.release_batch();
+                eng.tail.set(prev_tail);
+                return Err(gpu_failure("system prompt prefill", &m));
+            }
             p0 += t;
         }
         eng.release_batch();
@@ -717,7 +738,7 @@ fn fg_stitch_ikv(
             ));
         }
         eng.reserve(new_end + 64, true);
-        stitch_mounted_ikvs(eng, &[cart], fg.pos, 0)?
+        stitch_mounted_ikvs_checked(eng, &[cart], fg.pos, 0)?
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     fg.pos = st.end_pos;
@@ -927,6 +948,19 @@ impl StreamDecoder {
     }
 }
 
+/// A GPU failure ended generation: say so, with the Metal text, and leave the session in a state the next turn can recover
+/// from. Nothing further is decoded, and no `TurnComplete` is sent, so the TUI reports the error and clears its live
+/// output through the `Error` event like any other worker failure (and restores the terminal normally).
+fn fail_generation(fg: &mut FgState, evt_tx: &Sender<WorkerEvent>, n: usize, msg: &str) {
+    fg.pending = None;
+    fg.needs_close_model = true;
+    fg.telemetry.generated_tok += n;
+    let _ = evt_tx.send(WorkerEvent::Error(gpu_failure(
+        &format!("generation (after {n} token(s); partial output discarded)"),
+        msg,
+    )));
+}
+
 /// Pipelined dense or `Kv256k-Sparse` decode with live streaming deltas and per-token `cancel_gen`.
 #[allow(clippy::too_many_arguments)]
 fn fg_generate(
@@ -1051,21 +1085,28 @@ fn fg_generate(
         } else {
             eng.set_tokens(fg.pos, &[tok]);
             let mut inflight: VecDeque<(usize, _)> = VecDeque::new();
+            let mut gpu_err: Option<String> = None;
             eng.gen_reserve(fg.pos);
             inflight.push_back((fg.pos, eng.step(fg.pos, true, true)));
-            loop {
+            'pipe: loop {
                 if inflight.len() < 2 {
                     let pos = inflight.back().unwrap().0 + 1;
                     if pos >= eng.gen_capacity() {
                         for (_, cb) in inflight.iter() {
-                            cb.wait_ok();
+                            if let Err(m) = wait_step_checked(eng, cb) {
+                                gpu_err = Some(m);
+                                break 'pipe;
+                            }
                         }
                         eng.gen_reserve(pos);
                     }
                     inflight.push_back((pos, eng.step(pos, true, true)));
                 }
                 let (pos, cb) = inflight.pop_front().unwrap();
-                cb.wait_ok();
+                if let Err(m) = wait_step_checked(eng, &cb) {
+                    gpu_err = Some(m);
+                    break;
+                }
                 fg.pos = pos + 1;
                 tok = eng.token_at(pos + 1);
                 n += 1;
@@ -1077,7 +1118,10 @@ fn fg_generate(
                 if stop {
                     match inflight.pop_front() {
                         Some((p2, cb2)) => {
-                            cb2.wait_ok();
+                            if let Err(m) = wait_step_checked(eng, &cb2) {
+                                gpu_err = Some(m);
+                                break;
+                            }
                             fg.pos = p2 + 1;
                             fg.pending = None;
                         }
@@ -1088,12 +1132,24 @@ fn fg_generate(
                     break;
                 }
             }
+            if let Some(m) = gpu_err {
+                // let any step still in flight finish before the worker touches the engine again
+                for (_, cb) in inflight {
+                    let _ = cb.wait_check();
+                }
+                fail_generation(fg, evt_tx, n, &m);
+                return;
+            }
         }
     } else {
         while !stop {
             eng.set_tokens(fg.pos, &[tok]);
             eng.gen_reserve(fg.pos);
-            eng.step(fg.pos, true, false).wait_ok();
+            let cb = eng.step(fg.pos, true, false);
+            if let Err(m) = wait_step_checked(eng, &cb) {
+                fail_generation(fg, evt_tx, n, &m);
+                return;
+            }
             fg.pos += 1;
             tok = sampler.sample(eng.logits());
             n += 1;
@@ -1453,7 +1509,7 @@ fn run_worker_thread(
                                 } else {
                                     match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
                                         Ok((toks, ms, bytes)) => {
-                                            let _ = fg_prefill(
+                                            if let Err(e) = fg_prefill(
                                                 &eng,
                                                 sparse.as_mut(),
                                                 &mut fg,
@@ -1461,7 +1517,10 @@ fn run_worker_thread(
                                                 false,
                                                 false,
                                                 temp,
-                                            );
+                                            ) {
+                                                let _ = evt_tx.send(WorkerEvent::Error(e));
+                                                continue;
+                                            }
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                                             let _ = evt_tx.send(WorkerEvent::IkvMounted {
@@ -2142,7 +2201,7 @@ fn compile_single_file_foreground(
         "compiling {rel_path} ({} tok) -> .shadow-ikv/{ikv_filename}...",
         file_toks.len()
     )));
-    let res = ikv::pack_tokens_to_ikv(
+    let res = ikv::pack_tokens_to_ikv_checked(
         eng,
         tk,
         &file_toks,
@@ -2172,6 +2231,34 @@ fn compile_single_file_foreground(
         );
     }
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod gpu_failure_tests {
+    use super::*;
+
+    /// A failed GPU wait during generation stops it with one `Error` event that carries the Metal text and the `/clear`
+    /// advice: no `TurnComplete` (the TUI would show the partial text as a finished turn) and no further decoding.
+    #[test]
+    fn failed_generation_reports_once_and_resets_the_pending_state() {
+        let (tx, rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.pending = Some(7);
+        let metal = "Metal command buffer failed (status=Error, error=Insufficient Memory (domain MTLCommandBufferErrorDomain, code 8))";
+        fail_generation(&mut fg, &tx, 3, metal);
+        drop(tx);
+        let evs: Vec<WorkerEvent> = rx.iter().collect();
+        assert_eq!(evs.len(), 1, "exactly one event");
+        match &evs[0] {
+            WorkerEvent::Error(m) => {
+                assert!(m.contains(metal) && m.contains("/clear") && m.contains("3 token(s)"), "{m}");
+            }
+            _ => panic!("expected WorkerEvent::Error"),
+        }
+        assert_eq!(fg.pending, None);
+        assert!(fg.needs_close_model);
+        assert_eq!(fg.telemetry.generated_tok, 3);
+    }
 }
 
 #[cfg(test)]
