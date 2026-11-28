@@ -3664,6 +3664,9 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
         return;
     }
 
+    // A Metal failure aborts without running destructors, so earlier runs may have left files.
+    crate::tempfiles::sweep_stale_tmp(crate::tempfiles::CHECK_PREFIX);
+
     let d = decode_steps.clamp(8, 96);
     let gen_len = d.max(64);
     let pid = std::process::id();

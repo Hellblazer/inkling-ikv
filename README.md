@@ -52,6 +52,18 @@ cargo build --release
 ./target/release/inkling-ikv task-bench --effort 0.1 --with-kv4
 ```
 
+### GPU memory on 24 GB machines
+
+On a 24 GB Apple Silicon machine at the default GPU wired limit, `inkling-ikv check` (and other large runs, such as `task-bench` or a long `-c`) can exceed the GPU working set. The run then stops with a Metal out-of-memory error (`Insufficient Memory ... code 8`) instead of producing wrong output. Raise the limit for the run, or reduce `-c`:
+
+```sh
+sudo sysctl iogpu.wired_limit_mb=20480   # example: 20 GB for the GPU
+./target/release/inkling-ikv check -n 32 -c 8192
+sudo sysctl iogpu.wired_limit_mb=0       # back to the default (a reboot also resets it)
+```
+
+A run that stops this way ends without cleanup. The next `check` or `task-bench` removes the leftover `/tmp/inkling_ikv_test_<pid>_*.ikv` (or `/tmp/inkling_tb_<pid>_*.ikv`) files of processes that no longer exist, and `task-bench` keeps `--json` current after every finished run (`"complete": false` until the last task is done).
+
 ### TUI Harness Commands & Options
 
 Interactive slash commands: `/help`, `/tokens` (Dual Token Telemetry), `/shadow` (`.shadow-ikv/` status), `/pack-now`, `/mount <path>`, `/sparse`, `/dense`, `/sandbox [on|off]`, `/effort <f>`, `/temp <f>`, `/transcript`, `/clear`, `/quit`.
