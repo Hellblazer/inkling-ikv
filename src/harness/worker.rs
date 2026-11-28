@@ -474,15 +474,28 @@ impl FgState {
     /// A turn command stopped with a non-GPU error. If it had already advanced the state, the session holds a half-open
     /// message (and, after a Case-3 slice, a zeroed conv-state), so latch `gpu_failed`. Otherwise nothing moved: put
     /// `pending` and `needs_close_model` back so the next turn is framed as it would have been.
-    fn abandon_turn(&mut self, mark: TurnMark) {
+    /// Returns true when this call latched the flag.
+    fn abandon_turn(&mut self, mark: TurnMark) -> bool {
         if self.gpu_failed {
-            return;
+            return false;
         }
         if self.pos != mark.pos {
             self.gpu_failed = true;
+            true
         } else {
             self.pending = mark.pending;
             self.needs_close_model = mark.needs_close_model;
+            false
+        }
+    }
+
+    /// `abandon_turn` for a command that reports `e`: when this call latches the flag, `e` gets the `/clear` advice (once),
+    /// so the next refusal ("the GPU failed earlier") does not come as a surprise.
+    fn abandon_turn_err(&mut self, mark: TurnMark, e: String) -> String {
+        if self.abandon_turn(mark) {
+            with_clear_advice(e)
+        } else {
+            e
         }
     }
 
@@ -555,11 +568,29 @@ fn fg_gpu_failure(fg: &mut FgState, what: &str, msg: &str) -> String {
     gpu_failure(what, msg)
 }
 
+/// The advice a latched failure ends with.
+const CLEAR_ADVICE: &str = "The context is no longer reliable; run /clear.";
+
+/// True when `msg` already carries the advice. Every advice the worker emits (`gpu_failure`, `CLEAR_ADVICE`, the stitch
+/// seam message, the window-full text) says "run /clear"; a bare "/clear" does not count, since a file name can contain it.
+fn has_clear_advice(msg: &str) -> bool {
+    msg.contains("run /clear")
+}
+
+/// `msg` with the `/clear` advice appended, unless it already carries it.
+fn with_clear_advice(msg: String) -> String {
+    if has_clear_advice(&msg) {
+        msg
+    } else {
+        format!("{msg}. {CLEAR_ADVICE}")
+    }
+}
+
 /// Message for a stitch failure; latches `gpu_failed` when the stitch may already have written live state.
 fn fg_stitch_failure(fg: &mut FgState, e: StitchErr) -> String {
     if e.touched {
         fg.gpu_failed = true;
-        format!("{}. The context is no longer reliable; run /clear.", e.msg)
+        with_clear_advice(e.msg)
     } else {
         e.msg
     }
@@ -1496,7 +1527,7 @@ fn run_worker_thread(
                         if let Err(e) =
                             fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, temp)
                         {
-                            fg.abandon_turn(mark);
+                            let e = fg.abandon_turn_err(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1645,7 +1676,7 @@ fn run_worker_thread(
                                     false,
                                     temp,
                                 ) {
-                                    fg.abandon_turn(mark);
+                                    let e = fg.abandon_turn_err(mark, e);
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
                                     match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
@@ -1659,7 +1690,7 @@ fn run_worker_thread(
                                                 false,
                                                 temp,
                                             ) {
-                                                fg.abandon_turn(mark);
+                                                let e = fg.abandon_turn_err(mark, e);
                                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                                                 continue;
                                             }
@@ -1675,7 +1706,7 @@ fn run_worker_thread(
                                         }
                                         Err(e) => {
                                             // the head is already in: a clean stitch error leaves a half-open message
-                                            fg.abandon_turn(mark);
+                                            let e = fg.abandon_turn_err(mark, e);
                                             let _ = evt_tx.send(WorkerEvent::Error(e));
                                         }
                                     }
@@ -1738,7 +1769,7 @@ fn run_worker_thread(
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            fg.abandon_turn(mark);
+                            let e = fg.abandon_turn_err(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         }
                     }
@@ -1769,6 +1800,8 @@ fn run_worker_thread(
                     }
 
                     let mut failed = false;
+                    // The last error sent for a failed item, so a latch that follows adds the advice only if it lacks it.
+                    let mut last_err = String::new();
                     for item in items {
                         match item {
                             ToolResultItem::Text { tool, target: _, body } => {
@@ -1799,6 +1832,7 @@ fn run_worker_thread(
                                     false,
                                     temp,
                                 ) {
+                                    last_err.clone_from(&e);
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                     failed = true;
                                     break;
@@ -1818,6 +1852,7 @@ fn run_worker_thread(
                                     Err(e) => {
                                         if fg.gpu_failed {
                                             // the stitch may have written live state: no fallback text on top of it
+                                            last_err.clone_from(&e);
                                             let _ = evt_tx.send(WorkerEvent::Error(e));
                                             failed = true;
                                             break;
@@ -2019,6 +2054,7 @@ fn run_worker_thread(
                                                         false,
                                                         temp,
                                                     ) {
+                                                        last_err.clone_from(&e);
                                                         let _ = evt_tx.send(WorkerEvent::Error(e));
                                                         failed = true;
                                                         break;
@@ -2057,6 +2093,7 @@ fn run_worker_thread(
                                                             || e.contains("exceed")
                                                             || e.contains("context window full")
                                                         {
+                                                            last_err.clone_from(&e);
                                                             let _ =
                                                                 evt_tx.send(WorkerEvent::Error(e));
                                                             failed = true;
@@ -2086,7 +2123,10 @@ fn run_worker_thread(
                         }
                     }
                     if failed {
-                        fg.abandon_turn(mark);
+                        // The error was sent where it happened; if this abandon latches and it carried no advice, add it.
+                        if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {
+                            let _ = evt_tx.send(WorkerEvent::Error(CLEAR_ADVICE.to_string()));
+                        }
                         continue;
                     }
 
@@ -2117,7 +2157,7 @@ fn run_worker_thread(
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            fg.abandon_turn(mark);
+                            let e = fg.abandon_turn_err(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         }
                     }
@@ -2438,6 +2478,11 @@ mod gpu_failure_tests {
         &s[..s.find("#[cfg(test)]").expect("test module")]
     }
 
+    /// `src` with each line's `//` comment cut off.
+    fn code(src: &str) -> String {
+        src.lines().map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n")
+    }
+
     /// Text of `src` from the first `from` to the next `to` after it.
     fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
         let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
@@ -2633,7 +2678,135 @@ mod gpu_failure_tests {
         assert!(chain.contains("tokens[t_start..t_end]"));
         let arm = between(src, "match fg_stitch_ikv_slice(", "// Graceful fallback");
         assert!(arm.contains("if fg.gpu_failed"), "{arm}");
-        assert!(src.matches("fg.abandon_turn(mark);").count() >= 7, "every turn command abandons through the mark");
+        // Each turn command abandons at its own sites (seven in all), so one command cannot make up for another. The
+        // checks read the code with line comments removed, so a comment that quotes a call does not satisfy them.
+        let drain = code(&src[src.find("WorkerCmd::SetEffort(new_eff) =>").expect("SetEffort arm")..]);
+        let drain = drain.as_str();
+        let effort = between(drain, "WorkerCmd::SetEffort(new_eff) =>", "WorkerCmd::SetTemp(");
+        assert_eq!(effort.matches("fg.abandon_turn_err(mark, e)").count(), 1, "SetEffort prefill failure");
+        let mount = between(drain, "WorkerCmd::ClearSession =>", "WorkerCmd::UserMessage { text } =>");
+        assert_eq!(mount.matches("fg.abandon_turn_err(mark, e)").count(), 3, "MountFile");
+        let stitch = &mount[mount.find("match fg_stitch_ikv(").expect("MountFile stitch")..];
+        for (what, site) in [
+            ("head prefill failure", between(mount, "&open,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
+            ("close prefill failure", between(mount, "&close,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
+            ("stitch failure", between(stitch, "Err(e) => {", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
+        ] {
+            assert!(site.contains("fg.abandon_turn_err(mark, e)"), "MountFile {what}: {site}");
+        }
+        let user = between(drain, "WorkerCmd::UserMessage { text } =>", "WorkerCmd::ToolResultsBatch { items } =>");
+        assert_eq!(user.matches("fg.abandon_turn_err(mark, e)").count(), 1, "UserMessage prefill failure");
+        let batch = between(drain, "WorkerCmd::ToolResultsBatch { items } =>", "if handled_cmd {");
+        assert_eq!(batch.matches("fg.abandon_turn_err(mark, e)").count(), 1, "ToolResultsBatch final prefill failure");
+        // The failed-item block is the last `if failed {` (the inner one only breaks out of the item loop). It sends the
+        // advice once, only when the abandon latched and the error already sent for the item lacks it.
+        let failed = &batch[batch.rfind("if failed {").expect("failed block")..];
+        let failed = between(failed, "if failed {", "continue;");
+        assert!(failed.contains("if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {"), "{failed}");
+        assert_eq!(failed.matches("WorkerEvent::Error(CLEAR_ADVICE.to_string())").count(), 1, "{failed}");
+        assert_eq!(batch.matches("CLEAR_ADVICE").count(), 1, "the batch sends the advice in one place");
+        // every item failure records its error text before sending it
+        assert_eq!(batch.matches("failed = true;").count(), 4);
+        assert_eq!(batch.matches("last_err.clone_from(&e);").count(), 4);
+        assert_eq!(src.matches("fg.abandon_turn_err(mark, e)").count(), 6);
+        assert_eq!(src.matches("fg.abandon_turn(mark)").count(), 1);
+    }
+
+    /// A latch that the reported error does not mention gets the `/clear` advice, once: from a stitch failure that touched
+    /// live state, and from `abandon_turn_err` when the turn had already moved the state.
+    #[test]
+    fn latched_failures_carry_the_clear_advice_once() {
+        let once = |m: &str| m.matches("/clear").count() == 1 && m.ends_with(CLEAR_ADVICE);
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let m = fg_stitch_failure(&mut fg, touched("mounting x would exceed Kv256k ctx 4096 (current 4000)"));
+        assert!(fg.gpu_failed && once(&m), "{m}");
+        // an error that already says so is left as it is
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let said = gpu_failure("seam recompute", "boom");
+        assert_eq!(fg_stitch_failure(&mut fg, touched(&said)), said);
+        assert!(fg.gpu_failed);
+
+        // a file name that contains "/clear" is not advice: the advice is still appended, once
+        for name in ["src/clear.rs", "docs/clearing.md"] {
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            let m = fg_stitch_failure(&mut fg, touched(&format!("mounting {name} (9 tok) would exceed Kv256k ctx 8")));
+            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            let mark = fg.turn_mark();
+            fg.pos = 3;
+            let m = fg.abandon_turn_err(mark, format!("stitching {name} slice (9 tok) exceeds dense ctx 8"));
+            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
+        }
+        // every advice the worker emits is recognised as advice
+        for m in [
+            gpu_failure("prefill", "x"),
+            CLEAR_ADVICE.to_string(),
+            "context window full (9 / 8 tok); run /clear to reset session".to_string(),
+            "seam recompute stopped: x. The context is no longer reliable; run /clear.".to_string(),
+        ] {
+            assert!(has_clear_advice(&m), "{m}");
+        }
+
+        // the turn moved the state: latch, advice appended
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.pos = 10;
+        let mark = fg.turn_mark();
+        fg.pos = 15;
+        let m = fg.abandon_turn_err(mark, "mounting y would exceed ctx".to_string());
+        assert!(fg.gpu_failed && once(&m), "{m}");
+        // the same message with advice already in it is not doubled
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let mark = fg.turn_mark();
+        fg.pos = 5;
+        let said = "context window full (9 / 8 tok); run /clear to reset session".to_string();
+        assert_eq!(fg.abandon_turn_err(mark, said.clone()), said);
+        assert!(fg.gpu_failed);
+        // nothing moved: the message is untouched and the flag stays down
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.pending = Some(3);
+        let mark = fg.turn_mark();
+        fg.pending = None;
+        let m = fg.abandon_turn_err(mark, "mounting z would exceed ctx".to_string());
+        assert_eq!((m.as_str(), fg.gpu_failed, fg.pending), ("mounting z would exceed ctx", false, Some(3)));
+        // already latched: the first message carried the advice, the later ones are not extended
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.gpu_failed = true;
+        let mark = fg.turn_mark();
+        fg.pos = 2;
+        assert_eq!(fg.abandon_turn_err(mark, "later".to_string()), "later");
+    }
+
+    /// The stitch helpers return a `StitchErr`, and the worker has exactly four places that turn one into text: the dense
+    /// and sparse variants of the whole-file mount and of the slice mount. Each passes the error through `fg_stitch_failure`
+    /// (which latches on `touched`), so none can drop the flag with `String::from` or `.msg`.
+    #[test]
+    fn every_fg_stitch_call_passes_its_error_through_fg_stitch_failure() {
+        let src = prod_src();
+        assert_eq!(src.matches("fg_stitch_failure(fg, e)").count(), 4);
+        let mount = between(src, "fn fg_stitch_ikv(", "fn fg_stitch_ikv_slice(");
+        let slice = between(src, "fn fg_stitch_ikv_slice(", "enum DecodeMode");
+        for (f, call) in [
+            (mount, "stitch_ikv_into_kv256k("),
+            (mount, "stitch_mounted_ikvs_checked("),
+            (slice, "stitch_ikv_slice_kv256k("),
+            (slice, "stitch_ikv_slice_dense("),
+        ] {
+            let at = f.find(call).unwrap_or_else(|| panic!("missing {call}"));
+            let stmt = &f[at..at + f[at..].find(';').expect("statement end")];
+            assert!(stmt.contains(".map_err(|e| fg_stitch_failure(fg, e))?"), "{call}: {stmt}");
+        }
+    }
+
+    /// The sparse prefill latches `gpu_failed` on any pool error past the window check (the session may be ahead of
+    /// `fg.pos`), before it returns the error with the `/clear` advice.
+    #[test]
+    fn sparse_prefill_pool_error_latches_the_flag() {
+        let src = prod_src();
+        let f = between(src, "fn fg_prefill(", "fn ensure_system_initialized");
+        let arm = between(f, "let out_first = match pooled {", "fg.pos = sb.sess.pos;");
+        let latch = arm.find("fg.gpu_failed = true;").expect("latch");
+        assert!(latch < arm.find("return Err(").expect("return"), "{arm}");
+        assert!(arm.contains("run /clear"), "{arm}");
     }
 
     /// Nothing moved: the framing comes back. Something moved: the half-open message latches the flag.

@@ -4481,3 +4481,86 @@ mod tests {
         }
     }
 }
+
+/// Source-text pins for `StitchErr::touched` (bead xzno). A bare `?` on a stitch call that writes live session state
+/// compiles, because `From<String> for StitchErr` gives `touched: false`; the worker would then treat a half-written
+/// ring, conv-state or session as clean and not latch `gpu_failed`. These tests read this file's production half and
+/// check each such statement for its own marker.
+#[cfg(test)]
+mod touched_pin_tests {
+    const TOUCHED: &str = ".map_err(StitchErr::touched)";
+    /// The running-flag form, used on the calls that are clean until an earlier step has set `touched`.
+    const FLAG: &str = "StitchErr { msg: e, touched }";
+
+    fn prod() -> &'static str {
+        let s = include_str!("ikv.rs");
+        &s[..s.find("#[cfg(test)]").expect("test module")]
+    }
+
+    /// Text of `src` from the first `from` to the next `to` after it.
+    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+        let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
+        let b = a + src[a..].find(to).unwrap_or_else(|| panic!("missing {to:?} after {from:?}"));
+        &src[a..b]
+    }
+
+    /// The statement that starts at each occurrence of `call` in `f`, up to its `;`.
+    fn stmts<'a>(f: &'a str, call: &str) -> Vec<&'a str> {
+        let v: Vec<&str> = f
+            .match_indices(call)
+            .map(|(i, _)| &f[i..i + f[i..].find(';').expect("statement end")])
+            .collect();
+        assert!(!v.is_empty(), "missing {call:?}");
+        v
+    }
+
+    fn all_touched(f: &str, call: &str, n: usize) {
+        let v = stmts(f, call);
+        assert_eq!(v.len(), n, "{call}");
+        for s in v {
+            assert!(s.contains(TOUCHED), "{call} must be reported as touched: {s}");
+        }
+    }
+
+    /// `stitch_mounted_impl` (the dense `/mount` and `MountIkv` path): the SWA ring and conv-state mounts and the seam
+    /// refresh write live state and are `touched`; the full-KV mount and token read use the running flag, which the SWA, CS
+    /// and seam steps set first.
+    #[test]
+    fn dense_mount_sites_report_touched() {
+        let f = between(prod(), "fn stitch_mounted_impl(", "pub(crate) fn stitch_ikv_into_kv256k(");
+        all_touched(f, "mount_swa_range_into_engine(eng, g_cur, loc_start, f_len)", 1);
+        all_touched(f, "mount_swa_range_into_engine(eng, g_cur, loc_from, f_len)", 1);
+        all_touched(f, "mount_cs_into_engine(eng)", 2);
+        all_touched(f, "mount_full_into_engine(eng, g_cur, s_n)", 1);
+        for call in ["mount_full_into_engine(eng, g_cur, 0)", "read_tokens_prefix(s_n)"] {
+            for s in stmts(f, call) {
+                assert!(s.contains(FLAG), "{call} must use the running flag: {s}");
+            }
+        }
+        let seam = between(f, "prefill_chunks_impl(", "seam_ms +=");
+        assert!(seam.contains("StitchErr::touched(format!(") && seam.contains("touched = true;"), "{seam}");
+        // the flag is set before the first write that can fail, in both branches
+        let ring = between(f, "touched = true; // overwrites live ring entries", "mount_swa_range_into_engine(");
+        assert!(!ring.contains("mount_"), "{ring}");
+        let last = between(f, "if is_last {", "mount_cs_into_engine(eng)");
+        assert!(last.contains("touched = true;"), "{last}");
+    }
+
+    /// `stitch_ikv_slice_dense` (the `MountIkvChain` dense path): the EOF slice overwrites the live ring and conv-state.
+    #[test]
+    fn dense_slice_sites_report_touched() {
+        let f = between(prod(), "pub fn stitch_ikv_slice_dense(", "pub fn stitch_ikv_slice_kv256k(");
+        all_touched(f, "mount_swa_slice_into_engine(", 1);
+        all_touched(f, "mount_cs_into_engine(eng)", 1);
+    }
+
+    /// The sparse pool appends and the CS-slot zeroing write the session: each is `touched`, in the function that owns it.
+    #[test]
+    fn sparse_stitch_sites_report_touched() {
+        let one = between(prod(), "pub(crate) fn stitch_ikv_into_kv256k(", "pub fn stitch_ikv_slice_dense(");
+        all_touched(one, ".append_fp16_kv_from_engine_checked(", 1);
+        let slice = between(prod(), "pub fn stitch_ikv_slice_kv256k(", "// ====");
+        all_touched(slice, ".append_fp16_kv_from_engine_checked(", 2);
+        all_touched(slice, ".zero_cs_slots_checked(", 1);
+    }
+}
