@@ -1,0 +1,21 @@
+# The TUI worker runs on a thread where `fatal()` (abort) skips the terminal restore and can orphan a tool child, and a
+# failed command buffer must never be waited with a bare `waitUntilCompleted` (it returns normally on a GPU error).
+# These calls abort on a Metal failure or skip the status check. Use the `_checked` / `wait_check` form and return the
+# error; the command-line batch code that wants the abort allows the lint where it calls them.
+disallowed-methods = [
+    { path = "objc2_metal::MTLCommandBuffer::waitUntilCompleted", reason = "returns normally on a GPU failure; use inkling::metal::CmdBufWait::wait_check" },
+    { path = "inkling::metal::CmdBufWait::wait_ok", reason = "aborts on a GPU failure; use wait_check and return the error" },
+    { path = "inkling::metal::CmdLog::check_ok", reason = "aborts on a GPU failure; use CmdLog::check" },
+    { path = "inkling::metal::CmdLog::check", reason = "does not report a buffer still pending after the last wait, which is then dropped unchecked; after the last wait use check_final" },
+    { path = "inkling::metal::CmdLog::check_final_ok", reason = "aborts on a GPU failure; use CmdLog::check_final" },
+    { path = "inkling::engine::Engine::wait_step", reason = "aborts on a GPU failure; use Engine::wait_step_check" },
+    { path = "inkling::kv256k::Kv256kPool::step_one", reason = "aborts on a GPU failure; use step_one_checked" },
+    { path = "inkling::kv256k::Kv256kPool::step_single_logits", reason = "aborts on a GPU failure; use step_single_logits_checked" },
+    { path = "inkling::kv256k::Kv256kPool::prefill_append_chunked", reason = "aborts on a GPU failure; use prefill_append_chunked_checked" },
+    { path = "inkling::kv256k::Kv256kPool::load_session_from_engine", reason = "aborts on a GPU failure; use load_session_from_engine_checked" },
+    { path = "inkling::kv256k::Kv256kPool::calibrate_dc_mean_from_engine", reason = "aborts on a GPU failure; use calibrate_dc_mean_from_engine_checked" },
+    { path = "inkling::kv256k::Kv256kPool::append_fp16_kv_from_engine", reason = "aborts on a GPU failure; use append_fp16_kv_from_engine_checked" },
+    { path = "inkling::kv256k::Kv256kPool::zero_cs_slots", reason = "aborts on a GPU failure; use zero_cs_slots_checked" },
+]
+# `disallowed_methods` is `deny` in Cargo.toml. It sees method calls, not macros: `msg_send![cb, waitUntilCompleted]` would
+# bypass it, so tests/no_raw_msg_send.rs keeps `msg_send` out of src/.

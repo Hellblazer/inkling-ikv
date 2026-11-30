@@ -15,8 +15,8 @@
 //!   - Optional Mode 4 (`--with-kv4`): Pre-Compiled `WHT-KV4` `.ikv` Multi-File Blind Stitch (`seam = 0`)
 
 use crate::ikv::{
-    fnv1a_bytes, pack_tokens_to_ikv, prefill_chunks, stitch_mounted_ikvs, MountedIkv,
-    TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
+    fnv1a_bytes, pack_tokens_to_ikv, prefill_chunks, stitch_mounted_ikvs, MountedIkv, OnGpuFailure,
+    StitchErr, TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
 };
 use inkling::engine::{Engine, EXT};
 use inkling::metal::CmdBufWait;
@@ -1014,6 +1014,7 @@ fn eval_task_on_engine(
 }
 
 /// Advance a single `Kv256kSession` by one token using fused GPU argmax and summarize any completed page.
+#[allow(clippy::disallowed_methods)] // command-line batch run: an abort on a GPU failure is the wanted failure
 fn kv256k_step_one(pool: &mut Kv256kPool, sess: &mut Kv256kSession, tok_in: u32) -> Result<u32, String> {
     sess.next_tok = tok_in;
     let (cb, pinned) =
@@ -1042,6 +1043,7 @@ fn kv256k_step_one(pool: &mut Kv256kPool, sess: &mut Kv256kSession, tok_in: u32)
 /// Loads directly from exact FP16 `eng` at `base_len` (BEFORE `q_toks`) and feeds EVERY question
 /// token AND generated token through genuine sparse-WHT 48-layer decode!
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // command-line batch run: an abort on a GPU failure is the wanted failure
 fn eval_task_on_kv256k(
     eng: &Engine,
     tk: &Tokenizer,
@@ -1338,6 +1340,7 @@ fn run_suite(
             &p,
             KV_FMT_WHT_K3V2,
             true,
+            OnGpuFailure::Abort,
         )?;
         k3v2_disk_bytes += m.ikv_file_bytes;
         raw_fp16_bytes += m.raw_fp16_bytes;
@@ -1363,7 +1366,7 @@ fn run_suite(
     prefill_chunks(eng, &sys_toks, 0, false);
     let k3v2_sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
 
-    let st_k3v2 = stitch_mounted_ikvs(eng, &carts_k3v2, sys_toks.len(), 0)?;
+    let st_k3v2 = stitch_mounted_ikvs(eng, &carts_k3v2, sys_toks.len(), 0).map_err(StitchErr::into_msg)?;
     assert_eq!(st_k3v2.end_pos, base_len);
     eng.release_batch();
     let k3v2_snap = eng.snapshot();
@@ -1431,6 +1434,7 @@ fn run_suite(
                 &p,
                 KV_FMT_WHT_KV4,
                 true,
+                OnGpuFailure::Abort,
             )?;
             kv4_disk_bytes += m.ikv_file_bytes;
             kv4_paths.push(p);
@@ -1451,7 +1455,7 @@ fn run_suite(
         prefill_chunks(eng, &sys_toks, 0, false);
         let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
 
-        let st_kv4 = stitch_mounted_ikvs(eng, &carts_kv4, sys_toks.len(), 0)?;
+        let st_kv4 = stitch_mounted_ikvs(eng, &carts_kv4, sys_toks.len(), 0).map_err(StitchErr::into_msg)?;
         eng.release_batch();
         let kv4_snap = eng.snapshot();
         drop(carts_kv4);
@@ -1570,16 +1574,28 @@ struct PartialRun {
     run: ModeRun,
 }
 
-/// Collects results as they finish and keeps `--json` current, so an abort (a Metal failure ends the
-/// process through `fatal()`) loses only the run in flight. Every write is atomic and carries
-/// `"complete": false` until [`ResultSink::finish`] writes `"complete": true`.
+/// Collects results as they finish. When `--json` names a regular file or nothing at all, the sink keeps it current, so an
+/// abort (a Metal failure ends the process through `fatal()`) loses only the run in flight: every write replaces the file
+/// through a sibling temp file and a rename, and carries `"complete": false` until [`ResultSink::finish`] writes
+/// `"complete": true`. Any other target (a symlink, a device such as `/dev/stdout`, a fifo) cannot be replaced and a
+/// stream cannot be rewritten, so it gets one document, from `finish`, written straight through.
 struct ResultSink<'a> {
     opts: &'a TaskBenchOpts,
     t_start: Instant,
     suites: Vec<SuiteMetrics>,
     reports: Vec<TaskReport>,
     partial: Vec<PartialRun>,
+    /// The target can be replaced atomically, so `flush` may rewrite it.
+    incremental: bool,
     warned: bool,
+}
+
+/// True for a regular file or an absent path: what a temp file and a rename can safely replace.
+fn json_target_is_replaceable(path: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 impl<'a> ResultSink<'a> {
@@ -1590,6 +1606,7 @@ impl<'a> ResultSink<'a> {
             suites: Vec::with_capacity(2),
             reports: Vec::with_capacity(25),
             partial: Vec::new(),
+            incremental: json_target_is_replaceable(&opts.json_out),
             warned: false,
         }
     }
@@ -1613,23 +1630,31 @@ impl<'a> ResultSink<'a> {
         self.flush();
     }
 
-    /// Final write: `"complete": true`. Returns the write error for the caller to report.
+    /// Final write: `"complete": true`, the only write to a target that cannot be replaced. Returns the write error for the
+    /// caller to report; the document itself goes to stderr first, so a report that took hours is not lost with it.
     fn finish(&mut self, total_wall_s: f64) -> Result<(), String> {
-        write_json_report(
-            &self.opts.json_out,
-            self.opts,
-            &self.suites,
-            &self.reports,
-            &[],
-            true,
-            total_wall_s,
-        )
+        self.finish_to(&mut std::io::stderr(), total_wall_s)
     }
 
-    /// Rewrites the JSON as incomplete.
+    fn finish_to(&mut self, unwritten: &mut dyn std::io::Write, total_wall_s: f64) -> Result<(), String> {
+        let j = render_json_report(self.opts, &self.suites, &self.reports, &[], true, total_wall_s);
+        let r = if self.incremental {
+            write_json_atomic(&self.opts.json_out, &j)
+        } else {
+            std::fs::write(&self.opts.json_out, &j).map_err(|e| format!("write JSON {}: {e}", self.opts.json_out))
+        };
+        if r.is_err() {
+            let _ = writeln!(unwritten, "[task-bench] the report could not be written to {}; it follows:\n{j}", self.opts.json_out);
+        }
+        r
+    }
+
+    /// Rewrites the JSON as incomplete, when the target allows it. A failure is reported once; `finish` reports its own.
     fn flush(&mut self) {
-        let r = write_json_report(
-            &self.opts.json_out,
+        if !self.incremental {
+            return;
+        }
+        let j = render_json_report(
             self.opts,
             &self.suites,
             &self.reports,
@@ -1637,7 +1662,7 @@ impl<'a> ResultSink<'a> {
             false,
             self.t_start.elapsed().as_secs_f64(),
         );
-        if let Err(e) = r {
+        if let Err(e) = write_json_atomic(&self.opts.json_out, &j) {
             if !self.warned {
                 self.warned = true;
                 eprintln!("[task-bench] WARNING: incremental JSON write failed: {e}");
@@ -1646,58 +1671,20 @@ impl<'a> ResultSink<'a> {
     }
 }
 
-/// Writes `contents` to `path`. A regular (or absent) target in a writable directory is replaced
-/// through a sibling temp file and a rename, so a reader (or an abort part-way) never sees a
-/// truncated file. Anything else (a symlink, a device such as `/dev/stdout`, a fifo, an unwritable
-/// directory, a failed temp write or rename) is written straight through to `path`, as a plain
-/// `--json` write always was.
+/// Replaces `path` through a sibling temp file and a rename, so a reader (or an abort part-way) never sees a truncated
+/// file. A failed temp write or rename is an error with the temp file removed; the target is not written another way.
 fn write_json_atomic(path: &str, contents: &str) -> Result<(), String> {
-    atomic_replace(
-        path,
-        contents,
-        &|p, c| std::fs::write(p, c),
-        &|from, to| std::fs::rename(from, to),
-    )
-}
-
-fn atomic_replace(
-    path: &str,
-    contents: &str,
-    write: &dyn Fn(&str, &str) -> std::io::Result<()>,
-    rename: &dyn Fn(&str, &str) -> std::io::Result<()>,
-) -> Result<(), String> {
-    let direct = || write(path, contents).map_err(|e| format!("write JSON {path}: {e}"));
-    let replaceable = match std::fs::symlink_metadata(path) {
-        Ok(md) => md.file_type().is_file(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    };
-    if !replaceable {
-        return direct();
-    }
     let tmp = format!("{path}.tmp.{}", std::process::id());
-    if write(&tmp, contents).is_err() {
+    if let Err(e) = std::fs::write(&tmp, contents) {
         // A partial temp file (ENOSPC) must not stay behind.
         let _ = std::fs::remove_file(&tmp);
-        return direct();
+        return Err(format!("write JSON {tmp}: {e}"));
     }
-    if rename(&tmp, path).is_err() {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return direct();
+        return Err(format!("replace JSON {path}: {e}"));
     }
     Ok(())
-}
-
-fn write_json_report(
-    path: &str,
-    opts: &TaskBenchOpts,
-    suites: &[SuiteMetrics],
-    reports: &[TaskReport],
-    partial: &[PartialRun],
-    complete: bool,
-    total_wall_s: f64,
-) -> Result<(), String> {
-    let j = render_json_report(opts, suites, reports, partial, complete, total_wall_s);
-    write_json_atomic(path, &j)
 }
 
 fn render_json_report(
@@ -2258,60 +2245,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A target that cannot be replaced (here a symlink) is written once, by `finish`, through the link; the runs before it
+    /// leave it alone.
     #[test]
-    fn json_atomic_write_through_a_symlink_keeps_the_link() {
+    fn json_sink_writes_a_symlink_target_once_in_finish() {
         let d = scratch_dir("symlink");
         let real = d.join("real.json");
         let link = d.join("link.json");
         std::fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        write_json_atomic(link.to_str().unwrap(), "new").unwrap();
+        let opts = TaskBenchOpts { json_out: link.to_str().unwrap().to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        assert!(!sink.incremental);
+        sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));
+        sink.finish_suite(test_suite("S1"), vec![test_report("A01", "S1")]);
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "old", "no incremental write to a symlink");
+        sink.finish(1.0).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        let fin = std::fs::read_to_string(&real).unwrap();
+        assert!(fin.contains("\"complete\": true") && fin.matches("\"benchmark\"").count() == 1, "{fin}");
         assert!(leftover_tmps(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A device is never replaced, and gets exactly one document.
     #[test]
-    fn json_atomic_write_to_a_device_writes_directly() {
+    fn json_sink_writes_a_device_target_without_replacing_it() {
         use std::os::unix::fs::FileTypeExt;
-        write_json_atomic("/dev/null", "{\"v\": 1}\n").unwrap();
+        let opts = TaskBenchOpts { json_out: "/dev/null".to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        assert!(!sink.incremental);
+        sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));
+        sink.finish(1.0).unwrap();
         let md = std::fs::symlink_metadata("/dev/null").unwrap();
         assert!(md.file_type().is_char_device(), "/dev/null must not be replaced");
     }
 
+    /// A failed temp write is an error and leaves nothing behind; the target is not written another way.
     #[test]
-    fn json_atomic_write_temp_write_failure_removes_partial_and_writes_directly() {
+    fn json_atomic_write_failure_is_an_error_and_leaves_nothing() {
         let d = scratch_dir("tmpfail");
-        let path = d.join("out.json");
-        let path = path.to_str().unwrap();
-        let tmp_prefix = format!("{path}.tmp.");
-        // Simulates ENOSPC: the temp file is created and filled in part, then the write fails.
-        let write = |p: &str, c: &str| -> std::io::Result<()> {
-            if p.starts_with(&tmp_prefix) {
-                std::fs::write(p, &c[..1])?;
-                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
-            }
-            std::fs::write(p, c)
-        };
-        atomic_replace(path, "whole", &write, &|a, b| std::fs::rename(a, b)).unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "whole");
-        assert!(leftover_tmps(&d).is_empty(), "partial temp file must be removed");
+        let path = d.join("no-such-dir").join("out.json");
+        let err = write_json_atomic(path.to_str().unwrap(), "whole").unwrap_err();
+        assert!(err.contains("write JSON"), "{err}");
+        assert!(!d.join("no-such-dir").exists() && leftover_tmps(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A rename that fails (the target is a directory by then) removes the temp file and is an error.
     #[test]
-    fn json_atomic_write_rename_failure_removes_temp_and_writes_directly() {
+    fn json_atomic_rename_failure_removes_the_temp_file() {
         let d = scratch_dir("renfail");
         let path = d.join("out.json");
-        let path = path.to_str().unwrap();
-        std::fs::write(path, "old").unwrap();
-        let rename = |_: &str, _: &str| -> std::io::Result<()> {
-            Err(std::io::Error::from_raw_os_error(libc::EXDEV))
-        };
-        atomic_replace(path, "new", &|p, c| std::fs::write(p, c), &rename).unwrap();
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+        std::fs::create_dir(&path).unwrap();
+        let err = write_json_atomic(path.to_str().unwrap(), "new").unwrap_err();
+        assert!(err.contains("replace JSON"), "{err}");
         assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A sink over a file that already exists (a regular file) rewrites it after each run, not just at the end.
+    #[test]
+    fn json_sink_over_an_existing_regular_file_rewrites_it_incrementally() {
+        let d = scratch_dir("sinkexisting");
+        let path = d.join("res.json");
+        std::fs::write(&path, "PREVIOUS COMPLETE RUN").unwrap();
+        let opts = TaskBenchOpts { json_out: path.to_str().unwrap().to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        assert!(sink.incremental);
+        sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));
+        let mid = std::fs::read_to_string(&path).unwrap();
+        assert!(mid.contains("\"complete\": false") && mid.contains("\"answer\": \"first\""), "{mid}");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When the final write fails, the document goes to the `unwritten` stream and the error comes back.
+    #[test]
+    fn json_finish_failure_prints_the_document() {
+        let d = scratch_dir("finishfail");
+        let path = d.join("no-such-dir").join("res.json");
+        let opts = TaskBenchOpts { json_out: path.to_str().unwrap().to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        sink.finish_suite(test_suite("S1"), vec![test_report("A01", "S1")]);
+        let mut out = Vec::new();
+        let err = sink.finish_to(&mut out, 3.0).unwrap_err();
+        assert!(err.contains("write JSON"), "{err}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("could not be written") && out.contains("\"complete\": true") && out.contains("\"id\": \"A01\""), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A temp write that fails part-way (the file size limit stands in for ENOSPC) leaves no partial temp file and leaves the
+    /// existing target as it was. The limit is process-wide, so the check runs in a child process of this test binary.
+    #[test]
+    fn json_atomic_write_removes_a_partial_temp_file() {
+        const DIR_VAR: &str = "INKLING_TBJSON_FSIZE_DIR";
+        if let Ok(dir) = std::env::var(DIR_VAR) {
+            let path = format!("{dir}/out.json");
+            std::fs::write(&path, "old").unwrap();
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let lim = libc::rlimit { rlim_cur: 16, rlim_max: 16 };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+            }
+            let err = write_json_atomic(&path, &"x".repeat(4096)).unwrap_err();
+            assert!(err.contains("write JSON"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            return;
+        }
+        let d = scratch_dir("fsize");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "task_bench::tests::json_atomic_write_removes_a_partial_temp_file", "--test-threads=1"])
+            .env(DIR_VAR, &d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the child did not run the test");
+        assert!(leftover_tmps(&d).is_empty(), "a partial temp file stayed behind: {:?}", leftover_tmps(&d));
+        assert_eq!(std::fs::read_to_string(d.join("out.json")).unwrap(), "old");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2368,7 +2420,7 @@ mod tests {
         sink.finish(12.5).unwrap();
         let fin = read();
         assert!(fin.contains("\"complete\": true"));
-        assert!(!fin.contains("\"partial_runs\""), "final file keeps the original shape");
+        assert!(!fin.contains("\"partial_runs\""), "the final file has no partial_runs block");
         for key in ["\"benchmark\"", "\"overall\"", "\"categories\"", "\"suites\"", "\"tasks\""] {
             assert!(fin.contains(key), "final file lost {key}");
         }

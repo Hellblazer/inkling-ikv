@@ -1,6 +1,6 @@
 # inkling-ikv
 
-Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a live coding/document-search agent harness for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of [`erisinky` (`../inkling-engine`)](https://github.com/Eriskii/erisinky).
+Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a live coding/document-search agent harness for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of the engine in [`Hellblazer/erisinky`](https://github.com/Hellblazer/erisinky), a fork of [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), checked out as `../inkling-engine`.
 
 - **Full write-up, interactive diagrams, and timelapse benchmarks:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 
@@ -31,7 +31,11 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkling-engine`.
+Requires macOS on Apple Silicon with Metal 4, Rust 1.95.0 (`rust-toolchain.toml` pins it), and a sibling checkout of `Hellblazer/erisinky` at `../inkling-engine`. The upstream `Eriskii/erisinky` does not build this crate: the TUI worker and the `.ikv` stitch helpers call the Result-returning waits (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`) that the fork added. The oldest fork commit that has all of them is `a411027`; a checkout at or after it works, and the fork's `main` is what this crate is tested against.
+
+```sh
+git clone https://github.com/Hellblazer/erisinky ../inkling-engine
+```
 
 ```sh
 cargo build --release
@@ -62,7 +66,7 @@ sudo sysctl iogpu.wired_limit_mb=20480   # example: 20 GB for the GPU
 sudo sysctl iogpu.wired_limit_mb=0       # back to the default (a reboot also resets it)
 ```
 
-A run that stops this way ends without cleanup. The next `check` removes the leftover `/tmp/inkling_ikv_test_<pid>_*.ikv` files of processes that no longer exist, and the next `task-bench` does the same for its `/tmp/inkling_tb_<pid>_*.ikv` files. `task-bench` also keeps `--json` current after every finished run (`"complete": false` until the last task is done).
+A run that stops this way ends without cleanup. The next `check` removes the leftover `/tmp/inkling_ikv_test_<pid>_*.ikv` files of processes that no longer exist, and the next `task-bench` does the same for its `/tmp/inkling_tb_<pid>_*.ikv` files. `task-bench` also keeps `--json` current after every finished run (`"complete": false` until the last task is done) when the target is a regular file or does not exist yet. A target that cannot be replaced (a symlink, `/dev/stdout`, a fifo) gets one document, written at the end.
 
 ### TUI Harness Commands & Options
 

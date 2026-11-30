@@ -15,10 +15,11 @@ use crate::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
 use crate::ikv::{
     self, format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
     pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
-    stitch_ikv_slice_kv256k, stitch_mounted_ikvs_checked, MountedIkv, PackOutcome, SliceStitchStats, StitchErr,
+    stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, OnGpuFailure, PackOutcome, SliceStitchStats,
+    StitchErr,
 };
 use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::metal::{CmdBuf, CmdBufWait, CmdLog};
+use inkling::metal::{CmdBufWait, CmdLog};
 use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::tokenizer::Tokenizer;
@@ -257,6 +258,22 @@ impl WorkerHandle {
         }
     }
 
+    /// A handle with no worker thread, for tests of the code that consumes the worker's events: the test sends events on the
+    /// returned sender and reads the commands the consumer sends on the returned receiver.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, Sender<WorkerEvent>, Receiver<WorkerCmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
+        let handle = Self {
+            cmd_tx,
+            evt_rx,
+            fg_urgent: Arc::new(AtomicBool::new(false)),
+            cancel_gen: Arc::new(AtomicBool::new(false)),
+            join: None,
+        };
+        (handle, evt_tx, cmd_rx)
+    }
+
     pub fn send_fg(&self, cmd: WorkerCmd) {
         self.fg_urgent.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(cmd);
@@ -429,9 +446,12 @@ struct FgState {
     temp: f32,
     telemetry: TokenTelemetry,
     backup: Option<FgKvBackup>,
-    /// Sticky: a GPU failure was reported for the foreground session, so conv/SWA state (and the Kv256k session position)
-    /// may be ahead of `pos`. Commands that would prefill or generate on it refuse until `clear()`.
-    gpu_failed: bool,
+    /// Sticky: why the foreground session cannot be trusted any more (a GPU failure, or a stitch that may have written live
+    /// state), so conv/SWA state and the Kv256k session position may be ahead of `pos`. The first cause is kept. Commands
+    /// that would prefill or generate on it refuse, naming the cause, until `clear()`.
+    needs_clear: Option<String>,
+    /// Shadow-pack failures already reported; rearmed by a successful pack and by `/clear`.
+    pack_failures: PackFailureGate,
 }
 
 impl FgState {
@@ -446,7 +466,8 @@ impl FgState {
             temp,
             telemetry: TokenTelemetry::new(max_ctx),
             backup: None,
-            gpu_failed: false,
+            needs_clear: None,
+            pack_failures: PackFailureGate::default(),
         }
     }
 
@@ -471,35 +492,36 @@ impl FgState {
         }
     }
 
-    /// A turn command stopped with a non-GPU error. If it had already advanced the state, the session holds a half-open
-    /// message (and, after a Case-3 slice, a zeroed conv-state), so latch `gpu_failed`. Otherwise nothing moved: put
-    /// `pending` and `needs_close_model` back so the next turn is framed as it would have been.
-    /// Returns true when this call latched the flag.
-    fn abandon_turn(&mut self, mark: TurnMark) -> bool {
-        if self.gpu_failed {
-            return false;
-        }
-        if self.pos != mark.pos {
-            self.gpu_failed = true;
-            true
+    /// Mark the session as needing `/clear` for `cause` (the first cause is kept) and return `cause` with the advice, the
+    /// text to report for this failure. The advice is added here and in `refuse_while_latched`, nowhere else.
+    fn latch(&mut self, cause: String) -> String {
+        let msg = format!("{cause}. {CLEAR_ADVICE}");
+        self.needs_clear.get_or_insert(cause);
+        msg
+    }
+
+    /// A turn command stopped with error `e`. If the session is already latched, `e` is reported as it is. If the command
+    /// had already advanced the state, the session holds a half-open message (and, after a Case-3 slice, a zeroed
+    /// conv-state), so latch with `e` as the cause and return it with the advice. Otherwise nothing moved: put `pending`
+    /// and `needs_close_model` back so the next turn is framed as it would have been, and return `e` as it is.
+    fn abandon_turn(&mut self, mark: TurnMark, e: String) -> String {
+        if self.needs_clear.is_some() {
+            e
+        } else if self.pos != mark.pos {
+            self.latch(e)
         } else {
             self.pending = mark.pending;
             self.needs_close_model = mark.needs_close_model;
-            false
-        }
-    }
-
-    /// `abandon_turn` for a command that reports `e`: when this call latches the flag, `e` gets the `/clear` advice (once),
-    /// so the next refusal ("the GPU failed earlier") does not come as a surprise.
-    fn abandon_turn_err(&mut self, mark: TurnMark, e: String) -> String {
-        if self.abandon_turn(mark) {
-            with_clear_advice(e)
-        } else {
             e
         }
     }
 
-    /// The host-side half of `clear`: everything but the engine. Lifts `gpu_failed`.
+    /// Store a new thinking effort, clamped to the range the system prompt can state.
+    fn set_effort(&mut self, e: f32) {
+        self.effort = e.clamp(0.0, 1.0);
+    }
+
+    /// The host-side half of `clear`: everything but the engine. Lifts `needs_clear`.
     fn reset_state(&mut self) {
         self.backup = None;
         self.pos = 0;
@@ -507,9 +529,21 @@ impl FgState {
         self.needs_close_model = false;
         self.initialized = false;
         self.pinned_first_user = false;
-        self.gpu_failed = false;
+        self.needs_clear = None;
+        self.pack_failures.rearm();
         self.telemetry.clear();
     }
+}
+
+/// `/clear`: the sparse session first (which frees what a failed call left attached, and drops the DC mean), then the
+/// foreground state, whose latch lifts last. The one path every session reset takes except the switch to the sparse backend,
+/// which has no session yet.
+fn clear_session(fg: &mut FgState, eng: &Engine, sparse: Option<&mut SparseBackend<'_>>) {
+    if let Some(sb) = sparse {
+        sb.pool.reset_session(&mut sb.sess);
+        sb.pool.clear_dc_mean();
+    }
+    fg.clear(eng);
 }
 
 fn format_effort(e: f32) -> String {
@@ -549,59 +583,31 @@ enum PrefillFirst {
     DenseEngine(u32),
 }
 
-/// Wait for a step's final command buffer and check it, then the `--kv-disk` intermediate buffers (`Engine::wait_step_check`).
-/// Returns the failure text instead of aborting: this runs on the TUI worker thread, where `fatal()` skips the terminal
-/// restore (tui.rs panic hook only) and can orphan a running tool child. The engine call also leaves the GPU quiescent on
-/// `Err`, so the worker can send the error and wait for `/clear`.
-fn wait_step_checked(eng: &Engine, cb: &CmdBuf) -> Result<(), String> {
-    eng.wait_step_check(cb)
-}
-
-/// Error text for a failed GPU wait on the worker: names what stopped and that the context cannot be trusted afterwards.
-fn gpu_failure(what: &str, msg: &str) -> String {
-    format!("{what} stopped: {msg}. The context is no longer reliable; run /clear.")
-}
-
-/// `gpu_failure` for a failure in the foreground session: also latches `fg.gpu_failed`, so later turns refuse until `/clear`.
-fn fg_gpu_failure(fg: &mut FgState, what: &str, msg: &str) -> String {
-    fg.gpu_failed = true;
-    gpu_failure(what, msg)
-}
-
 /// The advice a latched failure ends with.
 const CLEAR_ADVICE: &str = "The context is no longer reliable; run /clear.";
 
-/// True when `msg` already carries the advice. Every advice the worker emits (`gpu_failure`, `CLEAR_ADVICE`, the stitch
-/// seam message, the window-full text) says "run /clear"; a bare "/clear" does not count, since a file name can contain it.
-fn has_clear_advice(msg: &str) -> bool {
-    msg.contains("run /clear")
+/// What stopped, for a failed GPU wait on the worker (the cause that `FgState::latch` records).
+fn gpu_cause(what: &str, msg: &str) -> String {
+    format!("{what} stopped: {msg}")
 }
 
-/// `msg` with the `/clear` advice appended, unless it already carries it.
-fn with_clear_advice(msg: String) -> String {
-    if has_clear_advice(&msg) {
-        msg
-    } else {
-        format!("{msg}. {CLEAR_ADVICE}")
-    }
-}
-
-/// Message for a stitch failure; latches `gpu_failed` when the stitch may already have written live state.
+/// Message for a stitch failure; latches the session when the stitch may already have written live state.
 fn fg_stitch_failure(fg: &mut FgState, e: StitchErr) -> String {
-    if e.touched {
-        fg.gpu_failed = true;
-        with_clear_advice(e.msg)
+    let touched = e.is_touched();
+    let msg = e.into_msg();
+    if touched {
+        fg.latch(msg)
     } else {
-        e.msg
+        msg
     }
 }
 
-/// True (after sending one `Error` and touching nothing else) when `cmd` would prefill or generate on foreground state that a
-/// GPU failure left unreliable. Covers every command that reads or advances it: `UserMessage`, `ToolResultsBatch`,
+/// True (after sending one `Error` and touching nothing else) when `cmd` would prefill or generate on foreground state that
+/// an earlier failure left unreliable. Covers every command that reads or advances it: `UserMessage`, `ToolResultsBatch`,
 /// `MountFile` and `SetEffort` (which prefills an effort message once the system prompt is in; the value is still stored, for the next
 /// session). `PackNow`/`SetTemp` do not
-/// use the foreground state, and `SetBackend`/`ClearSession` rebuild it (`FgState::clear` lifts the flag).
-fn refuse_after_gpu_failure(fg: &mut FgState, cmd: &WorkerCmd, evt_tx: &Sender<WorkerEvent>) -> bool {
+/// use the foreground state, and `SetBackend`/`ClearSession` rebuild it (`FgState::clear` lifts the latch).
+fn refuse_while_latched(fg: &mut FgState, cmd: &WorkerCmd, evt_tx: &Sender<WorkerEvent>) -> bool {
     let what = match cmd {
         WorkerCmd::UserMessage { .. } => "message",
         WorkerCmd::ToolResultsBatch { .. } => "tool results",
@@ -609,34 +615,74 @@ fn refuse_after_gpu_failure(fg: &mut FgState, cmd: &WorkerCmd, evt_tx: &Sender<W
         WorkerCmd::SetEffort(_) => "effort change",
         _ => return false,
     };
-    if !fg.gpu_failed {
+    let Some(cause) = fg.needs_clear.clone() else {
         return false;
-    }
+    };
     if let WorkerCmd::SetEffort(e) = cmd {
         // The TUI has already taken the new value; keep the worker in step so the next system prompt uses it.
-        fg.effort = e.clamp(0.0, 1.0);
+        fg.set_effort(*e);
     }
     let _ = evt_tx.send(WorkerEvent::Error(format!(
-        "{what} not sent: the GPU failed earlier and the context is unreliable. Run /clear to start a fresh session."
+        "{what} not sent: an earlier failure left the context unreliable ({cause}). Run /clear to start a fresh session."
     )));
     true
 }
 
-/// Reports failed shadow packs: one `PackError` naming the file, then silence while the same text repeats, so a persistent
-/// failure does not raise one error per workspace file. A different error text, a successful pack (`rearm`) or `/clear`
-/// speaks again. The packer works on a backed-up copy of the foreground state (dense) or on scratch outside it (sparse),
-/// and waits every chunk, so a failure here leaves the foreground session intact and `fg.gpu_failed` as it was.
+/// Reports failed shadow packs: one `PackError` naming the file, then silence while the same class of error repeats, so a
+/// persistent failure does not raise one error per workspace file. A different class, a successful pack (`rearm`) or
+/// `/clear` speaks again. The packer works on a backed-up copy of the foreground state (dense) or on scratch outside it
+/// (sparse), and waits every chunk, so a failure here leaves the foreground session intact and `fg.needs_clear` as it was.
 #[derive(Default)]
 struct PackFailureGate {
-    last: Option<String>,
+    last_class: Option<String>,
+}
+
+/// The kind of an error, for deduplication: the text after the last `": "` (an I/O error is "<what it was doing> <path>:
+/// <cause>"), with each path-like word replaced by `<path>` and each number by `#`, except the number after `code` (a Metal
+/// error code names the cause). Two files that fail the same way ("No space left on device (os error #)", "document (# tok
+/// + # prefix) exceeds ...") share a class; two Metal causes ("... Insufficient Memory ... code 8", "... Invalid Resource
+/// ... code 9") do not.
+fn error_class(err: &str) -> String {
+    let err = err.rsplit_once(": ").map_or(err, |(_, kind)| kind);
+    let mut prev = "";
+    let mut words: Vec<String> = Vec::new();
+    for w in err.split_whitespace() {
+        let word = if w.contains('/') || w.contains(".ikv") {
+            "<path>".to_string()
+        } else if prev == "code" {
+            w.to_string()
+        } else {
+            let mut m = String::with_capacity(w.len());
+            let mut in_digits = false;
+            for c in w.chars() {
+                if c.is_ascii_digit() {
+                    if !in_digits {
+                        m.push('#');
+                    }
+                    in_digits = true;
+                } else {
+                    in_digits = false;
+                    m.push(c);
+                }
+            }
+            m
+        };
+        // a path with a space in it is several words
+        if !(word == "<path>" && words.last().is_some_and(|l| l == "<path>")) {
+            words.push(word);
+        }
+        prev = w;
+    }
+    words.join(" ")
 }
 
 impl PackFailureGate {
     fn report(&mut self, evt_tx: &Sender<WorkerEvent>, rel_path: &str, err: &str) {
-        if self.last.as_deref() == Some(err) {
+        let class = error_class(err);
+        if self.last_class.as_deref() == Some(class.as_str()) {
             return;
         }
-        self.last = Some(err.to_string());
+        self.last_class = Some(class);
         let _ = evt_tx.send(WorkerEvent::PackError {
             file: rel_path.to_string(),
             msg: err.to_string(),
@@ -644,8 +690,26 @@ impl PackFailureGate {
     }
 
     fn rearm(&mut self) {
-        self.last = None;
+        self.last_class = None;
     }
+}
+
+/// The tokens a prefill feeds: the pending sampled token (taken from `fg`), if any, then `toks`; and how many of them were
+/// the pending one. `None` when there is nothing to feed. The window is checked before `pending` is taken, so a refused
+/// turn leaves `pending` (and so the turn framing) as it was.
+fn take_prefill_tokens(fg: &mut FgState, toks: &[u32], max_ctx: usize) -> Result<Option<(Vec<u32>, usize)>, String> {
+    let n_all = usize::from(fg.pending.is_some()) + toks.len();
+    if n_all == 0 {
+        return Ok(None);
+    }
+    let end = fg.pos + n_all;
+    if end + 4 >= max_ctx {
+        return Err(format!("context window full ({end} / {max_ctx} tok); run /clear to reset session"));
+    }
+    let mut all: Vec<u32> = fg.pending.take().into_iter().collect();
+    let pending_added = all.len();
+    all.extend_from_slice(toks);
+    Ok(Some((all, pending_added)))
 }
 
 /// Prefill `toks` (preceded by any pending sampled token) at `fg.pos`, advancing `fg.pos`.
@@ -660,24 +724,14 @@ fn fg_prefill(
     logits_end: bool,
     temp: f32,
 ) -> Result<Option<PrefillFirst>, String> {
-    // Window check first: a refused turn must leave `pending` (and so the turn framing) as it was.
-    let n_all = usize::from(fg.pending.is_some()) + toks.len();
-    if n_all == 0 {
-        return Ok(None);
-    }
-    let end = fg.pos + n_all;
     let max_ctx = sparse.as_deref().map_or(eng.max_ctx, |sb| sb.pool.cfg.max_ctx);
-    if end + 4 >= max_ctx {
-        return Err(format!(
-            "context window full ({end} / {max_ctx} tok); run /clear to reset session"
-        ));
-    }
-    let mut all: Vec<u32> = fg.pending.take().into_iter().collect();
-    let pending_added = all.len();
-    all.extend_from_slice(toks);
+    let Some((all, pending_added)) = take_prefill_tokens(fg, toks, max_ctx)? else {
+        return Ok(None);
+    };
+    let end = fg.pos + all.len();
 
     if let Some(sb) = sparse.as_deref_mut() {
-        // Any pool error past the window check may leave `sb.sess.pos` ahead of `fg.pos`: latch `gpu_failed`.
+        // Any pool error past the window check may leave `sb.sess.pos` ahead of `fg.pos`: latch.
         let pooled = (|| -> Result<Option<PrefillFirst>, String> {
             let mut out_first: Option<PrefillFirst> = None;
             let use_chunk = all.len() >= 16
@@ -722,10 +776,7 @@ fn fg_prefill(
         })();
         let out_first = match pooled {
             Ok(o) => o,
-            Err(e) => {
-                fg.gpu_failed = true;
-                return Err(format!("{e}. The context is no longer reliable; run /clear."));
-            }
+            Err(e) => return Err(fg.latch(e)),
         };
         fg.pos = sb.sess.pos;
         let new_non_pending = all.len().saturating_sub(pending_added);
@@ -744,7 +795,9 @@ fn fg_prefill(
     if all.len() == 1 {
         // Single-token advance: decode step avoids batch-arena allocation & runs fast matvec kernels.
         let cb = eng.step(fg.pos, logits_end, need_argmax);
-        wait_step_checked(eng, &cb).map_err(|m| fg_gpu_failure(fg, "prefill", &m))?;
+        // `wait_step_check` returns the failure where `wait_step` would abort: this runs on the TUI worker thread, where
+        // `fatal()` skips the terminal restore and can orphan a running tool child. It leaves the GPU quiescent on `Err`.
+        eng.wait_step_check(&cb).map_err(|m| fg.latch(gpu_cause("prefill", &m)))?;
     } else {
         eng.ensure_batch(all.len().min(eng.chunk));
         let mut p0 = fg.pos;
@@ -769,11 +822,11 @@ fn fg_prefill(
             p0 += t;
         }
         if let Some(cb) = last {
-            wait_step_checked(eng, &cb).map_err(|m| fg_gpu_failure(fg, "prefill", &m))?;
+            eng.wait_step_check(&cb).map_err(|m| fg.latch(gpu_cause("prefill", &m)))?;
         }
         // The last buffer was waited and the log is dropped here: nothing may still be pending (`check_final`).
         if let Some(m) = log.check_final() {
-            return Err(fg_gpu_failure(fg, "prefill", &m));
+            return Err(fg.latch(gpu_cause("prefill", &m)));
         }
     }
     fg.pos = end;
@@ -821,21 +874,21 @@ fn ensure_system_initialized(
             if let Err(m) = cb.wait_check() {
                 eng.release_batch();
                 eng.tail.set(prev_tail);
-                return Err(fg_gpu_failure(fg, "system prompt prefill", &m));
+                return Err(fg.latch(gpu_cause("system prompt prefill", &m)));
             }
             p0 += t;
         }
         eng.release_batch();
         eng.tail.set(prev_tail);
 
-        // A pool error latches `gpu_failed`: a failed load leaves `sb.sess` poisoned (and partly attached) until `/clear`
+        // A pool error latches the session: a failed load leaves `sb.sess` poisoned (and partly attached) until `/clear`
         // runs `reset_session`. A failed calibration leaves the pool as it was, but the engine scratch was reset above.
         sb.pool
             .calibrate_dc_mean_from_engine_checked(sys_toks.len())
-            .map_err(|m| fg_gpu_failure(fg, "system prompt calibration", &m))?;
+            .map_err(|m| fg.latch(gpu_cause("system prompt calibration", &m)))?;
         sb.pool
             .load_session_from_engine_checked(&mut sb.sess, sys_toks.len(), 0)
-            .map_err(|m| fg_gpu_failure(fg, "system prompt load", &m))?;
+            .map_err(|m| fg.latch(gpu_cause("system prompt load", &m)))?;
         eng.shrink_kv();
 
         // Pin the head (first 2 pages) and tail (last 2 pages) of the system prompt, capped at half of Top-K.
@@ -896,7 +949,7 @@ fn fg_stitch_ikv(
             ));
         }
         eng.reserve(new_end + 64, true);
-        stitch_mounted_ikvs_checked(eng, &[cart], fg.pos, 0).map_err(|e| fg_stitch_failure(fg, e))?
+        stitch_mounted_ikvs(eng, &[cart], fg.pos, 0).map_err(|e| fg_stitch_failure(fg, e))?
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     fg.pos = st.end_pos;
@@ -1108,18 +1161,14 @@ impl StreamDecoder {
     }
 }
 
-/// A GPU failure ended generation: say so, with the Metal text, and leave the session in a state the next turn can recover
-/// from. Nothing further is decoded, and no `TurnComplete` is sent, so the TUI reports the error and clears its live
-/// output through the `Error` event like any other worker failure (and restores the terminal normally).
+/// A GPU failure ended generation: latch the session and say so, with the Metal text. Nothing further is decoded, and no
+/// `TurnComplete` is sent, so the TUI reports the error and clears its live output through the `Error` event like any other
+/// worker failure (and restores the terminal normally). The session is not usable afterwards: `pending` and the turn framing
+/// are left as they are, since only `/clear` (which resets them) gets past the refusal.
 fn fail_generation(fg: &mut FgState, evt_tx: &Sender<WorkerEvent>, n: usize, msg: &str) {
-    fg.pending = None;
-    fg.needs_close_model = true;
-    fg.gpu_failed = true;
     fg.telemetry.generated_tok += n;
-    let _ = evt_tx.send(WorkerEvent::Error(gpu_failure(
-        &format!("generation (after {n} token(s); partial output discarded)"),
-        msg,
-    )));
+    let cause = gpu_cause(&format!("generation (after {n} token(s); partial output discarded)"), msg);
+    let _ = evt_tx.send(WorkerEvent::Error(fg.latch(cause)));
 }
 
 /// Pipelined dense or `Kv256k-Sparse` decode with live streaming deltas and per-token `cancel_gen`.
@@ -1256,7 +1305,7 @@ fn fg_generate(
                     let pos = inflight.back().unwrap().0 + 1;
                     if pos >= eng.gen_capacity() {
                         for (_, cb) in inflight.iter() {
-                            if let Err(m) = wait_step_checked(eng, cb) {
+                            if let Err(m) = eng.wait_step_check(cb) {
                                 gpu_err = Some(m);
                                 break 'pipe;
                             }
@@ -1266,7 +1315,7 @@ fn fg_generate(
                     inflight.push_back((pos, eng.step(pos, true, true)));
                 }
                 let (pos, cb) = inflight.pop_front().unwrap();
-                if let Err(m) = wait_step_checked(eng, &cb) {
+                if let Err(m) = eng.wait_step_check(&cb) {
                     gpu_err = Some(m);
                     break;
                 }
@@ -1281,7 +1330,7 @@ fn fg_generate(
                 if stop {
                     match inflight.pop_front() {
                         Some((p2, cb2)) => {
-                            if let Err(m) = wait_step_checked(eng, &cb2) {
+                            if let Err(m) = eng.wait_step_check(&cb2) {
                                 gpu_err = Some(m);
                                 break;
                             }
@@ -1309,7 +1358,7 @@ fn fg_generate(
             eng.set_tokens(fg.pos, &[tok]);
             eng.gen_reserve(fg.pos);
             let cb = eng.step(fg.pos, true, false);
-            if let Err(m) = wait_step_checked(eng, &cb) {
+            if let Err(m) = eng.wait_step_check(&cb) {
                 fail_generation(fg, evt_tx, n, &m);
                 return;
             }
@@ -1404,6 +1453,35 @@ fn init_sparse_backend<'a>(
     ))
 }
 
+/// What `run` asks of the worker loop after one command.
+enum Flow {
+    Next,
+    Shutdown,
+}
+
+/// Hand each queued foreground command to `run`, behind the latch guard: a command that would prefill or generate on an
+/// unreliable session is refused (one `Error`) and never reaches `run`, whatever `run` is. Returns whether any command was
+/// taken, or `None` once `run` asked to shut down.
+fn drain_foreground(
+    fg: &mut FgState,
+    pending_cmd: &mut Option<WorkerCmd>,
+    cmd_rx: &Receiver<WorkerCmd>,
+    evt_tx: &Sender<WorkerEvent>,
+    mut run: impl FnMut(&mut FgState, WorkerCmd) -> Flow,
+) -> Option<bool> {
+    let mut handled = false;
+    while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
+        handled = true;
+        if refuse_while_latched(fg, &cmd, evt_tx) {
+            continue;
+        }
+        if let Flow::Shutdown = run(fg, cmd) {
+            return None;
+        }
+    }
+    Some(handled)
+}
+
 fn run_worker_thread(
     cfg: WorkerConfig,
     shadow: Arc<Mutex<ShadowStore>>,
@@ -1469,23 +1547,17 @@ fn run_worker_thread(
     };
 
     let mut force_pack_burst = false;
-    let mut pack_failures = PackFailureGate::default();
     let mut pending_cmd: Option<WorkerCmd> = None;
 
     loop {
         // ---------------------------------------------------------------------
         // Priority 1: Drain foreground commands immediately!
         // ---------------------------------------------------------------------
-        let mut handled_cmd = false;
-        while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
-            handled_cmd = true;
-            if refuse_after_gpu_failure(&mut fg, &cmd, &evt_tx) {
-                continue;
-            }
+        let drained = drain_foreground(&mut fg, &mut pending_cmd, &cmd_rx, &evt_tx, |fg, cmd| {
             match cmd {
                 WorkerCmd::Shutdown => {
                     fg.backup = None;
-                    return;
+                    return Flow::Shutdown;
                 }
                 WorkerCmd::PackNow => {
                     if shadow_disabled {
@@ -1507,7 +1579,7 @@ fn run_worker_thread(
                     }
                 }
                 WorkerCmd::SetEffort(new_eff) => {
-                    fg.effort = new_eff.clamp(0.0, 1.0);
+                    fg.set_effort(new_eff);
                     if fg.initialized {
                         if sparse.is_none() {
                             fg.ensure_restored(&eng);
@@ -1525,9 +1597,9 @@ fn run_worker_thread(
                         toks.extend(tk.encode(&msg, true));
                         let temp = fg.temp;
                         if let Err(e) =
-                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, temp)
+                            fg_prefill(&eng, sparse.as_mut(), fg, &toks, true, false, temp)
                         {
-                            let e = fg.abandon_turn_err(mark, e);
+                            let e = fg.abandon_turn(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         } else {
                             let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1586,10 +1658,8 @@ fn run_worker_thread(
                             }
                         }
                     } else {
-                        if let Some(mut sb) = sparse.take() {
-                            sb.pool.reset_session(&mut sb.sess);
-                        }
-                        fg.clear(&eng);
+                        clear_session(fg, &eng, sparse.as_mut());
+                        sparse = None;
                         let new_ctx = eng.max_ctx;
                         let lbl = format!("DENSE {}", fmt_tok_compact(new_ctx));
                         fg.telemetry = TokenTelemetry::new(new_ctx);
@@ -1604,12 +1674,7 @@ fn run_worker_thread(
                     }
                 }
                 WorkerCmd::ClearSession => {
-                    pack_failures.rearm();
-                    if let Some(sb) = sparse.as_mut() {
-                        sb.pool.reset_session(&mut sb.sess);
-                        sb.pool.clear_dc_mean();
-                    }
-                    fg.clear(&eng);
+                    clear_session(fg, &eng, sparse.as_mut());
                     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                     let _ = evt_tx.send(WorkerEvent::Info("session context cleared".to_string()));
                 }
@@ -1622,7 +1687,7 @@ fn run_worker_thread(
                         let _ = evt_tx.send(WorkerEvent::Error(
                             ".ikv mounting is disabled in --no-ikv mode".to_string(),
                         ));
-                        continue;
+                        return Flow::Next;
                     }
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
                     if sparse.is_none() {
@@ -1637,7 +1702,7 @@ fn run_worker_thread(
                             &eng,
                             sparse.is_some(),
                             &tk,
-                            &mut fg,
+                            fg,
                             &shadow,
                             &rel_path,
                             &abs_path,
@@ -1649,7 +1714,7 @@ fn run_worker_thread(
                     match ready_ikv {
                         Ok(cart_path) => {
                             if let Err(e) =
-                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                             {
                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                             } else {
@@ -1670,29 +1735,29 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
-                                    &mut fg,
+                                    fg,
                                     &open,
                                     false,
                                     false,
                                     temp,
                                 ) {
-                                    let e = fg.abandon_turn_err(mark, e);
+                                    let e = fg.abandon_turn(mark, e);
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
-                                    match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
+                                    match fg_stitch_ikv(&eng, sparse.as_mut(), fg, &cart_path) {
                                         Ok((toks, ms, bytes)) => {
                                             if let Err(e) = fg_prefill(
                                                 &eng,
                                                 sparse.as_mut(),
-                                                &mut fg,
+                                                fg,
                                                 &close,
                                                 false,
                                                 false,
                                                 temp,
                                             ) {
-                                                let e = fg.abandon_turn_err(mark, e);
+                                                let e = fg.abandon_turn(mark, e);
                                                 let _ = evt_tx.send(WorkerEvent::Error(e));
-                                                continue;
+                                                return Flow::Next;
                                             }
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1706,7 +1771,7 @@ fn run_worker_thread(
                                         }
                                         Err(e) => {
                                             // the head is already in: a clean stitch error leaves a half-open message
-                                            let e = fg.abandon_turn_err(mark, e);
+                                            let e = fg.abandon_turn(mark, e);
                                             let _ = evt_tx.send(WorkerEvent::Error(e));
                                         }
                                     }
@@ -1725,10 +1790,10 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+                        return Flow::Next;
                     }
                     let u_str = format!("<|message_user|><|content_text|>{text}<|end_message|>");
                     let mut u_toks = Vec::new();
@@ -1740,7 +1805,7 @@ fn run_worker_thread(
                     let user_start = fg.pos + usize::from(fg.pending.is_some());
                     u_toks.extend(tk.encode(&u_str, true));
                     let temp = fg.temp;
-                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, temp)
+                    match fg_prefill(&eng, sparse.as_mut(), fg, &u_toks, false, true, temp)
                     {
                         Ok(Some(first)) => {
                             if !fg.pinned_first_user {
@@ -1760,7 +1825,7 @@ fn run_worker_thread(
                                 sparse.as_mut(),
                                 &tk,
                                 &cfg,
-                                &mut fg,
+                                fg,
                                 first,
                                 ttft_ms,
                                 &cancel_gen,
@@ -1769,7 +1834,7 @@ fn run_worker_thread(
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            let e = fg.abandon_turn_err(mark, e);
+                            let e = fg.abandon_turn(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         }
                     }
@@ -1781,10 +1846,10 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+                        return Flow::Next;
                     }
 
                     // Emit Inkling-native `<|message_tool|>{fn}<|content_text|>{body}<|end_message|>`
@@ -1799,9 +1864,8 @@ fn run_worker_thread(
                         fg.needs_close_model = false;
                     }
 
-                    let mut failed = false;
-                    // The last error sent for a failed item, so a latch that follows adds the advice only if it lacks it.
-                    let mut last_err = String::new();
+                    // The first item failure ends the batch; it is reported once, below.
+                    let mut failure: Option<String> = None;
                     for item in items {
                         match item {
                             ToolResultItem::Text { tool, target: _, body } => {
@@ -1826,20 +1890,18 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
-                                    &mut fg,
+                                    fg,
                                     &pending_toks,
                                     false,
                                     false,
                                     temp,
                                 ) {
-                                    last_err.clone_from(&e);
-                                    let _ = evt_tx.send(WorkerEvent::Error(e));
-                                    failed = true;
+                                    failure = Some(e);
                                     break;
                                 }
                                 pending_toks.clear();
 
-                                match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &ikv_path) {
+                                match fg_stitch_ikv(&eng, sparse.as_mut(), fg, &ikv_path) {
                                     Ok((toks, ms, bytes)) => {
                                         let _ = evt_tx.send(WorkerEvent::IkvMounted {
                                             rel_path: rel_path.clone(),
@@ -1850,11 +1912,9 @@ fn run_worker_thread(
                                         });
                                     }
                                     Err(e) => {
-                                        if fg.gpu_failed {
+                                        if fg.needs_clear.is_some() {
                                             // the stitch may have written live state: no fallback text on top of it
-                                            last_err.clone_from(&e);
-                                            let _ = evt_tx.send(WorkerEvent::Error(e));
-                                            failed = true;
+                                            failure = Some(e);
                                             break;
                                         }
                                         let fallback = format!("(mount error: {e})");
@@ -2048,15 +2108,13 @@ fn run_worker_thread(
                                                     if let Err(e) = fg_prefill(
                                                         &eng,
                                                         sparse.as_mut(),
-                                                        &mut fg,
+                                                        fg,
                                                         &pending_toks,
                                                         false,
                                                         false,
                                                         temp,
                                                     ) {
-                                                        last_err.clone_from(&e);
-                                                        let _ = evt_tx.send(WorkerEvent::Error(e));
-                                                        failed = true;
+                                                        failure = Some(e);
                                                         break;
                                                     }
                                                     pending_toks.clear();
@@ -2065,7 +2123,7 @@ fn run_worker_thread(
                                                 match fg_stitch_ikv_slice(
                                                     &eng,
                                                     sparse.as_mut(),
-                                                    &mut fg,
+                                                    fg,
                                                     &cart,
                                                     t_start,
                                                     stitch_end,
@@ -2089,14 +2147,11 @@ fn run_worker_thread(
                                                         pending_toks.extend_from_slice(&trail_toks);
                                                     }
                                                     Err(e) => {
-                                                        if fg.gpu_failed
+                                                        if fg.needs_clear.is_some()
                                                             || e.contains("exceed")
                                                             || e.contains("context window full")
                                                         {
-                                                            last_err.clone_from(&e);
-                                                            let _ =
-                                                                evt_tx.send(WorkerEvent::Error(e));
-                                                            failed = true;
+                                                            failure = Some(e);
                                                             break;
                                                         }
                                                         // Graceful fallback to exact raw tokens on transient I/O error
@@ -2115,26 +2170,24 @@ fn run_worker_thread(
                                         }
                                     }
                                 }
-                                if failed {
+                                if failure.is_some() {
                                     break;
                                 }
                                 pending_toks.extend(tk.encode("<|end_message|>", true));
                             }
                         }
                     }
-                    if failed {
-                        // The error was sent where it happened; if this abandon latches and it carried no advice, add it.
-                        if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {
-                            let _ = evt_tx.send(WorkerEvent::Error(CLEAR_ADVICE.to_string()));
-                        }
-                        continue;
+                    if let Some(e) = failure {
+                        let e = fg.abandon_turn(mark, e);
+                        let _ = evt_tx.send(WorkerEvent::Error(e));
+                        return Flow::Next;
                     }
 
                     let temp = fg.temp;
                     match fg_prefill(
                         &eng,
                         sparse.as_mut(),
-                        &mut fg,
+                        fg,
                         &pending_toks,
                         false,
                         true,
@@ -2148,7 +2201,7 @@ fn run_worker_thread(
                                 sparse.as_mut(),
                                 &tk,
                                 &cfg,
-                                &mut fg,
+                                fg,
                                 first,
                                 ttft_ms,
                                 &cancel_gen,
@@ -2157,13 +2210,17 @@ fn run_worker_thread(
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            let e = fg.abandon_turn_err(mark, e);
+                            let e = fg.abandon_turn(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
                         }
                     }
                 }
             }
-        }
+            Flow::Next
+        });
+        let Some(handled_cmd) = drained else {
+            return;
+        };
 
         if handled_cmd {
             // Clear `fg_urgent` only after draining every queued foreground command.
@@ -2316,7 +2373,7 @@ fn run_worker_thread(
                 // Loop immediately so foreground command runs in < 200 ms!
             }
             Ok(PackOutcome::Done(metrics)) => {
-                pack_failures.rearm();
+                fg.pack_failures.rearm();
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_fresh(
                         &entry.rel_path,
@@ -2340,7 +2397,7 @@ fn run_worker_thread(
                 }
             }
             Err(e) => {
-                pack_failures.report(&evt_tx, &entry.rel_path, &e);
+                fg.pack_failures.report(&evt_tx, &entry.rel_path, &e);
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_error(&entry.rel_path, e);
                 }
@@ -2399,7 +2456,7 @@ fn compile_single_file_foreground(
         "compiling {rel_path} ({} tok) -> .shadow-ikv/{ikv_filename}...",
         file_toks.len()
     )));
-    let res = ikv::pack_tokens_to_ikv_checked(
+    let res = ikv::pack_tokens_to_ikv(
         eng,
         tk,
         &file_toks,
@@ -2408,6 +2465,7 @@ fn compile_single_file_foreground(
         &out_path_str,
         kv_format,
         true,
+        OnGpuFailure::Return,
     );
 
     if let Some(bk) = temp_backup {
@@ -2435,28 +2493,45 @@ fn compile_single_file_foreground(
 mod gpu_failure_tests {
     use super::*;
 
-    /// A failed GPU wait during generation stops it with one `Error` event that carries the Metal text and the `/clear`
-    /// advice: no `TurnComplete` (the TUI would show the partial text as a finished turn) and no further decoding.
-    #[test]
-    fn failed_generation_reports_once_and_resets_the_pending_state() {
-        let (tx, rx) = mpsc::channel();
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.pending = Some(7);
-        let metal = "Metal command buffer failed (status=Error, error=Insufficient Memory (domain MTLCommandBufferErrorDomain, code 8))";
-        fail_generation(&mut fg, &tx, 3, metal);
-        drop(tx);
-        let evs: Vec<WorkerEvent> = rx.iter().collect();
-        assert_eq!(evs.len(), 1, "exactly one event");
-        match &evs[0] {
-            WorkerEvent::Error(m) => {
-                assert!(m.contains(metal) && m.contains("/clear") && m.contains("3 token(s)"), "{m}");
-            }
+    const METAL: &str =
+        "Metal command buffer failed (status=Error, error=Insufficient Memory (domain MTLCommandBufferErrorDomain, code 8))";
+
+    fn events(rx: Receiver<WorkerEvent>) -> Vec<WorkerEvent> {
+        rx.try_iter().collect()
+    }
+
+    fn error_text(e: &WorkerEvent) -> &str {
+        match e {
+            WorkerEvent::Error(m) => m,
             _ => panic!("expected WorkerEvent::Error"),
         }
-        assert_eq!(fg.pending, None);
-        assert!(fg.needs_close_model);
+    }
+
+    /// A failed GPU wait during generation stops it with one `Error` event that carries the Metal text and the `/clear`
+    /// advice, and latches the session: no `TurnComplete` (the TUI would show the partial text as a finished turn).
+    #[test]
+    fn failed_generation_reports_once_and_latches() {
+        let (tx, rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fail_generation(&mut fg, &tx, 3, METAL);
+        drop(tx);
+        let evs = events(rx);
+        assert_eq!(evs.len(), 1, "exactly one event");
+        let m = error_text(&evs[0]);
+        assert!(m.contains(METAL) && m.contains("3 token(s)") && m.ends_with(CLEAR_ADVICE), "{m}");
         assert_eq!(fg.telemetry.generated_tok, 3);
-        assert!(fg.gpu_failed, "a failed generation latches the sticky flag");
+        let cause = fg.needs_clear.as_deref().expect("a failed generation latches the session");
+        assert!(cause.contains(METAL) && !cause.contains("/clear"), "{cause}");
+    }
+
+    #[test]
+    fn latch_keeps_the_first_cause_and_adds_the_advice_once() {
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let m = fg.latch("mounting x would exceed Kv256k ctx 4096 (current 4000)".to_string());
+        assert_eq!(m, format!("mounting x would exceed Kv256k ctx 4096 (current 4000). {CLEAR_ADVICE}"));
+        assert_eq!(m.matches("/clear").count(), 1);
+        fg.latch("second".to_string());
+        assert_eq!(fg.needs_clear.as_deref(), Some("mounting x would exceed Kv256k ctx 4096 (current 4000)"));
     }
 
     fn refused_cmds() -> Vec<WorkerCmd> {
@@ -2472,63 +2547,36 @@ mod gpu_failure_tests {
         ]
     }
 
-    /// The production half of this file, for the source-text checks below (the test modules mention the same names).
-    fn prod_src() -> &'static str {
-        let s = include_str!("worker.rs");
-        &s[..s.find("#[cfg(test)]").expect("test module")]
-    }
-
-    /// `src` with each line's `//` comment cut off.
-    fn code(src: &str) -> String {
-        src.lines().map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n")
-    }
-
-    /// Text of `src` from the first `from` to the next `to` after it.
-    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
-        let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
-        let b = a + src[a..].find(to).unwrap_or_else(|| panic!("missing {to:?} after {from:?}"));
-        &src[a..b]
-    }
-
+    /// While the session is latched, each foreground command yields exactly one `Error` that names the real cause (a stitch
+    /// or window error as much as a GPU failure) and the guard leaves the foreground state untouched.
     #[test]
-    fn fg_gpu_failure_latches_the_flag_and_formats_like_gpu_failure() {
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        assert!(!fg.gpu_failed);
-        let m = fg_gpu_failure(&mut fg, "prefill", "Metal said no");
-        assert!(fg.gpu_failed);
-        assert_eq!(m, gpu_failure("prefill", "Metal said no"));
-        assert!(m.contains("/clear"));
-    }
-
-    /// While the flag is set, each foreground command yields exactly one `Error` (GPU failed, run /clear) and the guard
-    /// leaves the foreground state untouched.
-    #[test]
-    fn commands_refuse_while_gpu_failed() {
-        for cmd in refused_cmds() {
-            let (tx, rx) = mpsc::channel();
-            let mut fg = FgState::new(4096, 0.5, 1.0);
-            fg.pos = 10;
-            fg.pending = Some(7);
-            fg.initialized = true;
-            fg.gpu_failed = true;
-            let label = format!("{cmd:?}");
-            assert!(refuse_after_gpu_failure(&mut fg, &cmd, &tx), "not refused: {label}");
-            drop(tx);
-            let evs: Vec<WorkerEvent> = rx.iter().collect();
-            assert_eq!(evs.len(), 1, "exactly one event for {label}");
-            match &evs[0] {
-                WorkerEvent::Error(m) => {
-                    assert!(m.contains("GPU failed") && m.contains("unreliable") && m.contains("/clear"), "{m}");
+    fn commands_refuse_while_latched_and_name_the_cause() {
+        for cause in [METAL, "mounting x would exceed Kv256k ctx 4096 (current 4000)"] {
+            for cmd in refused_cmds() {
+                let (tx, rx) = mpsc::channel();
+                let mut fg = FgState::new(4096, 0.5, 1.0);
+                fg.pos = 10;
+                fg.pending = Some(7);
+                fg.initialized = true;
+                fg.latch(cause.to_string());
+                let label = format!("{cmd:?}");
+                assert!(refuse_while_latched(&mut fg, &cmd, &tx), "not refused: {label}");
+                drop(tx);
+                let evs = events(rx);
+                assert_eq!(evs.len(), 1, "exactly one event for {label}");
+                let m = error_text(&evs[0]);
+                assert!(m.contains(cause) && m.contains("/clear"), "{m}");
+                if cause != METAL {
+                    assert!(!m.contains("GPU"), "a non-GPU cause is not called a GPU failure: {m}");
                 }
-                _ => panic!("expected WorkerEvent::Error for {label}"),
+                let want_effort = if matches!(cmd, WorkerCmd::SetEffort(_)) { 0.9 } else { 0.5 };
+                assert_eq!(
+                    (fg.pos, fg.pending, fg.effort, fg.needs_close_model),
+                    (10, Some(7), want_effort, false),
+                    "{label}"
+                );
+                assert!(fg.needs_clear.is_some() && fg.initialized);
             }
-            let want_effort = if matches!(cmd, WorkerCmd::SetEffort(_)) { 0.9 } else { 0.5 };
-            assert_eq!(
-                (fg.pos, fg.pending, fg.effort, fg.needs_close_model),
-                (10, Some(7), want_effort, false),
-                "{label}"
-            );
-            assert!(fg.gpu_failed && fg.initialized);
         }
     }
 
@@ -2538,23 +2586,23 @@ mod gpu_failure_tests {
     fn refused_set_effort_keeps_the_value_for_the_next_session() {
         let (tx, _rx) = mpsc::channel();
         let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.gpu_failed = true;
-        assert!(refuse_after_gpu_failure(&mut fg, &WorkerCmd::SetEffort(7.0), &tx));
+        fg.latch("boom".to_string());
+        assert!(refuse_while_latched(&mut fg, &WorkerCmd::SetEffort(7.0), &tx));
         assert_eq!(fg.effort, 1.0);
         fg.reset_state();
         assert_eq!(fg.effort, 1.0, "clear keeps the effort");
     }
 
-    /// With no failure the guard is silent for every command; commands that do not use the foreground state, or that rebuild
+    /// With no latch the guard is silent for every command; commands that do not use the foreground state, or that rebuild
     /// it, are never refused.
     #[test]
-    fn commands_pass_the_guard_unless_gpu_failed() {
+    fn commands_pass_the_guard_unless_latched() {
         let (tx, rx) = mpsc::channel();
         let mut fg = FgState::new(4096, 0.5, 1.0);
         for cmd in refused_cmds() {
-            assert!(!refuse_after_gpu_failure(&mut fg, &cmd, &tx));
+            assert!(!refuse_while_latched(&mut fg, &cmd, &tx));
         }
-        fg.gpu_failed = true;
+        fg.latch("boom".to_string());
         for cmd in [
             WorkerCmd::PackNow,
             WorkerCmd::SetTemp(0.0),
@@ -2562,254 +2610,165 @@ mod gpu_failure_tests {
             WorkerCmd::ClearSession,
             WorkerCmd::Shutdown,
         ] {
-            assert!(!refuse_after_gpu_failure(&mut fg, &cmd, &tx), "{cmd:?}");
+            assert!(!refuse_while_latched(&mut fg, &cmd, &tx), "{cmd:?}");
         }
         drop(tx);
-        assert_eq!(rx.iter().count(), 0, "no events from passing commands");
+        assert_eq!(events(rx).len(), 0, "no events from passing commands");
     }
 
-    /// The guard is the first statement of the drain loop: before `emit_status`, `ensure_restored` and any engine use.
+    /// A generation failure, then the next turn refused, then `/clear` recovers: the sequence the worker loop runs, without
+    /// an engine (the engine half, `clear_session`, only adds the pool reset).
     #[test]
-    fn guard_runs_first_in_the_drain_loop() {
-        let src = prod_src();
-        let head = between(src, "while let Some(cmd) = pending_cmd.take()", "if refuse_after_gpu_failure(");
-        assert_eq!(head.matches(';').count(), 1, "only `handled_cmd = true;` precedes the guard: {head}");
-        for bad in ["emit_status(", "ensure_restored(", "eng.", "&eng", "fg."] {
-            assert!(!head.contains(bad), "{bad} before the guard: {head}");
-        }
-        let tail = between(src, "if refuse_after_gpu_failure(", "match cmd {");
-        assert!(tail.contains("continue;"), "{tail}");
-        assert_eq!(src.matches("\n            match cmd {").count(), 1, "one command dispatch, all behind the guard");
-        assert_eq!(src.matches("cmd_rx.try_recv()").count(), 1, "one command intake into the loop");
-    }
-
-    /// `clear()` reaches `reset_state()` (the part tests can exercise without an `Engine`), and `ClearSession` and both
-    /// `SetBackend` switches go through `clear()`.
-    #[test]
-    fn clear_and_its_callers_reach_reset_state() {
-        let src = prod_src();
-        let clear = between(src, "fn clear(&mut self, eng: &Engine)", "/// The host-side half of `clear`");
-        assert!(clear.contains("self.reset_state();") && clear.contains("eng.reset();"), "{clear}");
-        let reset = between(src, "fn reset_state(&mut self)", "fn format_effort");
-        assert!(reset.contains("self.gpu_failed = false;"), "{reset}");
-        let set_backend = between(src, "WorkerCmd::SetBackend(want_sparse_opt)", "WorkerCmd::ClearSession =>");
-        assert_eq!(set_backend.matches("fg.clear(&eng);").count(), 2, "both switch directions clear");
-        let clear_session = between(src, "WorkerCmd::ClearSession =>", "WorkerCmd::MountFile");
-        assert!(clear_session.contains("fg.clear(&eng);"), "{clear_session}");
-    }
-
-    #[test]
-    fn clear_lifts_the_gpu_failed_flag() {
-        let (tx, _rx) = mpsc::channel();
+    fn failed_generation_then_refusal_then_clear_recovers() {
+        let (tx, rx) = mpsc::channel();
         let mut fg = FgState::new(4096, 0.5, 1.0);
-        fail_generation(&mut fg, &tx, 1, "boom");
-        assert!(fg.gpu_failed);
+        fg.pos = 40;
+        fg.initialized = true;
+        fail_generation(&mut fg, &tx, 1, METAL);
+        let turn = WorkerCmd::UserMessage { text: "hi".to_string() };
+        assert!(refuse_while_latched(&mut fg, &turn, &tx));
         fg.reset_state();
-        assert!(!fg.gpu_failed);
-        let cmd = WorkerCmd::UserMessage { text: "hi".to_string() };
-        assert!(!refuse_after_gpu_failure(&mut fg, &cmd, &tx));
+        assert!(fg.needs_clear.is_none() && !fg.initialized && fg.pos == 0);
+        assert!(!refuse_while_latched(&mut fg, &turn, &tx));
+        drop(tx);
+        let evs = events(rx);
+        assert_eq!(evs.len(), 2, "one Error for the failure, one for the refusal, nothing after /clear");
+        assert!(evs.iter().all(|e| matches!(e, WorkerEvent::Error(_))));
+        assert!(error_text(&evs[1]).contains(METAL));
     }
 
-    /// One `PackError` naming the file; the same text again is silent; a different text, `rearm` (a successful pack or
-    /// `/clear`) speak again.
+    fn every_cmd() -> Vec<WorkerCmd> {
+        let mut v = refused_cmds();
+        v.extend([
+            WorkerCmd::PackNow,
+            WorkerCmd::SetTemp(0.0),
+            WorkerCmd::SetBackend(None),
+            WorkerCmd::ClearSession,
+            WorkerCmd::Shutdown,
+        ]);
+        v
+    }
+
+    fn variant(cmd: &WorkerCmd) -> String {
+        format!("{cmd:?}").split([' ', '(', '{']).next().unwrap().to_string()
+    }
+
+    /// Drives the worker's drain with every command kind queued. Latched: the four commands that use the foreground state
+    /// are refused (one `Error` each) and never reach the handler; the rest (including `/clear`, which is the way out, and
+    /// `Shutdown`) do. Not latched: all reach the handler. A guard that is skipped, wrong, or after the handler fails this.
+    #[test]
+    fn drain_refuses_foreground_commands_while_latched_and_passes_the_rest() {
+        for latched in [true, false] {
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            for c in every_cmd() {
+                cmd_tx.send(c).unwrap();
+            }
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            if latched {
+                fg.latch("boom".to_string());
+            }
+            let mut seen = Vec::new();
+            let mut pending = None;
+            let out = drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, cmd| {
+                seen.push(variant(&cmd));
+                if matches!(cmd, WorkerCmd::Shutdown) { Flow::Shutdown } else { Flow::Next }
+            });
+            assert_eq!(out, None, "Shutdown ends the drain");
+            let all = ["UserMessage", "ToolResultsBatch", "MountFile", "SetEffort", "PackNow", "SetTemp", "SetBackend", "ClearSession", "Shutdown"];
+            let want: Vec<&str> = if latched { all[4..].to_vec() } else { all.to_vec() };
+            assert_eq!(seen, want, "latched={latched}");
+            drop(evt_tx);
+            let errs = events(evt_rx);
+            assert_eq!(errs.len(), if latched { 4 } else { 0 }, "latched={latched}");
+        }
+    }
+
+    /// A command queued behind `pending_cmd` is also drained, and the drain reports nothing taken when both are empty.
+    #[test]
+    fn drain_reports_whether_it_took_anything() {
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, _evt_rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let mut pending = None;
+        assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(false));
+        pending = Some(WorkerCmd::PackNow);
+        assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(true));
+    }
+
+    #[test]
+    fn error_class_groups_by_kind_not_by_file_and_keeps_metal_causes_apart() {
+        // the same failure on two files: one class
+        let a = error_class("write /w/.shadow-ikv/00ab12.ikv.tmp: No space left on device (os error 28)");
+        let b = error_class("write /w/sub dir/.shadow-ikv/99cd34.ikv.tmp: No space left on device (os error 28)");
+        assert_eq!(a, b);
+        assert_eq!(
+            error_class("document (9 tok + 4 prefix = 13 tok) exceeds engine max_ctx=8; pass -c 64"),
+            error_class("document (1200 tok + 4 prefix = 1204 tok) exceeds engine max_ctx=8; pass -c 1216"),
+        );
+        // different errors: different classes
+        assert_ne!(a, error_class("write /w/x.ikv.tmp: Input/output error (os error 5)"));
+        assert_ne!(a, error_class("disk full"));
+        // two Metal causes stay apart, one cause on two buffers does not
+        let oom = "Metal command buffer failed (status=Error, error=Insufficient Memory (domain MTLCommandBufferErrorDomain, code 8))";
+        let inv = "Metal command buffer failed (status=Error, error=Invalid Resource (domain MTLCommandBufferErrorDomain, code 9))";
+        assert_ne!(error_class(oom), error_class(inv));
+        let other_code = oom.replace("code 8", "code 3");
+        assert_ne!(error_class(oom), error_class(&other_code));
+        assert_eq!(error_class(oom), error_class(oom));
+    }
+
+    /// One `PackError` naming the file; the same class of error on another file is silent; another class (a different Metal
+    /// cause included), `rearm` (a successful pack or `/clear`) speak again.
     #[test]
     fn shadow_pack_failure_sends_an_error_naming_the_file() {
         let (tx, rx) = mpsc::channel();
         let mut gate = PackFailureGate::default();
-        gate.report(&tx, "src/a.rs", "Metal command buffer failed");
-        gate.report(&tx, "src/b.rs", "Metal command buffer failed");
-        gate.report(&tx, "src/c.rs", "disk full");
+        gate.report(&tx, "src/a.rs", "write /w/.shadow-ikv/aa.ikv.tmp: No space left on device (os error 28)");
+        gate.report(&tx, "src/b.rs", "write /w/.shadow-ikv/bb.ikv.tmp: No space left on device (os error 28)");
+        gate.report(&tx, "src/c.rs", "Metal command buffer failed (status=Error, error=Insufficient Memory (domain D, code 8))");
+        gate.report(&tx, "src/d.rs", "Metal command buffer failed (status=Error, error=Invalid Resource (domain D, code 9))");
         gate.rearm();
-        gate.report(&tx, "src/d.rs", "disk full");
+        gate.report(&tx, "src/e.rs", "write /w/.shadow-ikv/ee.ikv.tmp: No space left on device (os error 28)");
         drop(tx);
-        let evs: Vec<(String, String)> = rx
-            .iter()
+        let files: Vec<String> = events(rx)
+            .into_iter()
             .map(|e| match e {
-                WorkerEvent::PackError { file, msg } => (file, msg),
+                WorkerEvent::PackError { file, .. } => file,
                 _ => panic!("expected WorkerEvent::PackError"),
             })
             .collect();
-        assert_eq!(evs.len(), 3, "{evs:?}");
-        assert!(evs[0].0 == "src/a.rs" && evs[0].1.contains("Metal command buffer failed"), "{:?}", evs[0]);
-        assert!(evs[1].0 == "src/c.rs" && evs[1].1.contains("disk full"), "{:?}", evs[1]);
-        assert!(evs[2].0 == "src/d.rs", "{:?}", evs[2]);
+        assert_eq!(files, ["src/a.rs", "src/c.rs", "src/d.rs", "src/e.rs"]);
     }
 
-    /// The re-arm sites: a successful pack, and `/clear`. Removing either fails here.
+    /// `/clear` rearms the gate, so a failure that was already reported speaks again in the new session.
     #[test]
-    fn pack_failure_gate_is_rearmed_on_success_and_clear() {
-        let src = prod_src();
-        let done = between(src, "Ok(PackOutcome::Done(metrics)) => {", "mark_fresh(");
-        assert!(done.contains("pack_failures.rearm();"), "{done}");
-        let clear = between(src, "WorkerCmd::ClearSession =>", "WorkerCmd::MountFile");
-        assert!(clear.contains("pack_failures.rearm();"), "{clear}");
-        let err = between(src, "Err(e) => {\n                pack_failures.report(", "mark_error");
-        assert!(err.contains("pack_failures.report(&evt_tx, &entry.rel_path, &e)"), "{err}");
+    fn clear_rearms_the_pack_failure_gate() {
+        let (tx, rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.pack_failures.report(&tx, "a.rs", "disk full");
+        fg.pack_failures.report(&tx, "b.rs", "disk full");
+        fg.reset_state();
+        fg.pack_failures.report(&tx, "c.rs", "disk full");
+        drop(tx);
+        assert_eq!(events(rx).len(), 2);
     }
 
-    fn touched(msg: &str) -> StitchErr {
-        StitchErr { msg: msg.to_string(), touched: true }
-    }
-
-    /// A stitch that may have written live state latches the flag and says to `/clear`; a validation error does not.
+    /// A stitch that may have written live state latches and says to `/clear`; a validation error does not.
     #[test]
     fn stitch_failure_latches_only_when_live_state_was_touched() {
         let mut fg = FgState::new(4096, 0.5, 1.0);
-        let m = fg_stitch_failure(&mut fg, StitchErr::from("mounting x would exceed ctx".to_string()));
+        let m = fg_stitch_failure(&mut fg, StitchErr::clean("mounting x would exceed ctx".to_string()));
         assert_eq!(m, "mounting x would exceed ctx");
-        assert!(!fg.gpu_failed);
-        let m = fg_stitch_failure(&mut fg, touched("append failed"));
-        assert!(fg.gpu_failed && m.contains("append failed") && m.contains("/clear"), "{m}");
-        // a bare String converts to a clean error and back
-        let e: StitchErr = "x".to_string().into();
-        assert!(!e.touched);
-        assert_eq!(String::from(e), "x");
+        assert!(fg.needs_clear.is_none());
+        let m = fg_stitch_failure(&mut fg, StitchErr::touched("append failed".to_string()));
+        assert!(m.starts_with("append failed") && m.ends_with(CLEAR_ADVICE), "{m}");
+        assert_eq!(m.matches("/clear").count(), 1);
+        assert_eq!(fg.needs_clear.as_deref(), Some("append failed"));
     }
 
-    /// The tool-result fallbacks stop on the flag instead of appending `(mount error ...)` text and carrying on, and a
-    /// failed turn goes through `abandon_turn`.
-    #[test]
-    fn mount_fallbacks_stop_on_the_flag() {
-        let src = prod_src();
-        let one = between(src, "ToolResultItem::MountIkv {", "ToolResultItem::MountIkvChain");
-        let g = one.find("if fg.gpu_failed").expect("MountIkv checks the flag");
-        assert!(g < one.find("(mount error:").expect("fallback text"), "flag check precedes the fallback");
-        let chain = between(src, "// Graceful fallback", "} else {");
-        assert!(chain.contains("tokens[t_start..t_end]"));
-        let arm = between(src, "match fg_stitch_ikv_slice(", "// Graceful fallback");
-        assert!(arm.contains("if fg.gpu_failed"), "{arm}");
-        // Each turn command abandons at its own sites (seven in all), so one command cannot make up for another. The
-        // checks read the code with line comments removed, so a comment that quotes a call does not satisfy them.
-        let drain = code(&src[src.find("WorkerCmd::SetEffort(new_eff) =>").expect("SetEffort arm")..]);
-        let drain = drain.as_str();
-        let effort = between(drain, "WorkerCmd::SetEffort(new_eff) =>", "WorkerCmd::SetTemp(");
-        assert_eq!(effort.matches("fg.abandon_turn_err(mark, e)").count(), 1, "SetEffort prefill failure");
-        let mount = between(drain, "WorkerCmd::ClearSession =>", "WorkerCmd::UserMessage { text } =>");
-        assert_eq!(mount.matches("fg.abandon_turn_err(mark, e)").count(), 3, "MountFile");
-        let stitch = &mount[mount.find("match fg_stitch_ikv(").expect("MountFile stitch")..];
-        for (what, site) in [
-            ("head prefill failure", between(mount, "&open,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
-            ("close prefill failure", between(mount, "&close,", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
-            ("stitch failure", between(stitch, "Err(e) => {", "let _ = evt_tx.send(WorkerEvent::Error(e));")),
-        ] {
-            assert!(site.contains("fg.abandon_turn_err(mark, e)"), "MountFile {what}: {site}");
-        }
-        let user = between(drain, "WorkerCmd::UserMessage { text } =>", "WorkerCmd::ToolResultsBatch { items } =>");
-        assert_eq!(user.matches("fg.abandon_turn_err(mark, e)").count(), 1, "UserMessage prefill failure");
-        let batch = between(drain, "WorkerCmd::ToolResultsBatch { items } =>", "if handled_cmd {");
-        assert_eq!(batch.matches("fg.abandon_turn_err(mark, e)").count(), 1, "ToolResultsBatch final prefill failure");
-        // The failed-item block is the last `if failed {` (the inner one only breaks out of the item loop). It sends the
-        // advice once, only when the abandon latched and the error already sent for the item lacks it.
-        let failed = &batch[batch.rfind("if failed {").expect("failed block")..];
-        let failed = between(failed, "if failed {", "continue;");
-        assert!(failed.contains("if fg.abandon_turn(mark) && !has_clear_advice(&last_err) {"), "{failed}");
-        assert_eq!(failed.matches("WorkerEvent::Error(CLEAR_ADVICE.to_string())").count(), 1, "{failed}");
-        assert_eq!(batch.matches("CLEAR_ADVICE").count(), 1, "the batch sends the advice in one place");
-        // every item failure records its error text before sending it
-        assert_eq!(batch.matches("failed = true;").count(), 4);
-        assert_eq!(batch.matches("last_err.clone_from(&e);").count(), 4);
-        assert_eq!(src.matches("fg.abandon_turn_err(mark, e)").count(), 6);
-        assert_eq!(src.matches("fg.abandon_turn(mark)").count(), 1);
-    }
-
-    /// A latch that the reported error does not mention gets the `/clear` advice, once: from a stitch failure that touched
-    /// live state, and from `abandon_turn_err` when the turn had already moved the state.
-    #[test]
-    fn latched_failures_carry_the_clear_advice_once() {
-        let once = |m: &str| m.matches("/clear").count() == 1 && m.ends_with(CLEAR_ADVICE);
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        let m = fg_stitch_failure(&mut fg, touched("mounting x would exceed Kv256k ctx 4096 (current 4000)"));
-        assert!(fg.gpu_failed && once(&m), "{m}");
-        // an error that already says so is left as it is
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        let said = gpu_failure("seam recompute", "boom");
-        assert_eq!(fg_stitch_failure(&mut fg, touched(&said)), said);
-        assert!(fg.gpu_failed);
-
-        // a file name that contains "/clear" is not advice: the advice is still appended, once
-        for name in ["src/clear.rs", "docs/clearing.md"] {
-            let mut fg = FgState::new(4096, 0.5, 1.0);
-            let m = fg_stitch_failure(&mut fg, touched(&format!("mounting {name} (9 tok) would exceed Kv256k ctx 8")));
-            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
-            let mut fg = FgState::new(4096, 0.5, 1.0);
-            let mark = fg.turn_mark();
-            fg.pos = 3;
-            let m = fg.abandon_turn_err(mark, format!("stitching {name} slice (9 tok) exceeds dense ctx 8"));
-            assert!(fg.gpu_failed && m.ends_with(CLEAR_ADVICE) && m.matches(CLEAR_ADVICE).count() == 1, "{m}");
-        }
-        // every advice the worker emits is recognised as advice
-        for m in [
-            gpu_failure("prefill", "x"),
-            CLEAR_ADVICE.to_string(),
-            "context window full (9 / 8 tok); run /clear to reset session".to_string(),
-            "seam recompute stopped: x. The context is no longer reliable; run /clear.".to_string(),
-        ] {
-            assert!(has_clear_advice(&m), "{m}");
-        }
-
-        // the turn moved the state: latch, advice appended
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.pos = 10;
-        let mark = fg.turn_mark();
-        fg.pos = 15;
-        let m = fg.abandon_turn_err(mark, "mounting y would exceed ctx".to_string());
-        assert!(fg.gpu_failed && once(&m), "{m}");
-        // the same message with advice already in it is not doubled
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        let mark = fg.turn_mark();
-        fg.pos = 5;
-        let said = "context window full (9 / 8 tok); run /clear to reset session".to_string();
-        assert_eq!(fg.abandon_turn_err(mark, said.clone()), said);
-        assert!(fg.gpu_failed);
-        // nothing moved: the message is untouched and the flag stays down
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.pending = Some(3);
-        let mark = fg.turn_mark();
-        fg.pending = None;
-        let m = fg.abandon_turn_err(mark, "mounting z would exceed ctx".to_string());
-        assert_eq!((m.as_str(), fg.gpu_failed, fg.pending), ("mounting z would exceed ctx", false, Some(3)));
-        // already latched: the first message carried the advice, the later ones are not extended
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.gpu_failed = true;
-        let mark = fg.turn_mark();
-        fg.pos = 2;
-        assert_eq!(fg.abandon_turn_err(mark, "later".to_string()), "later");
-    }
-
-    /// The stitch helpers return a `StitchErr`, and the worker has exactly four places that turn one into text: the dense
-    /// and sparse variants of the whole-file mount and of the slice mount. Each passes the error through `fg_stitch_failure`
-    /// (which latches on `touched`), so none can drop the flag with `String::from` or `.msg`.
-    #[test]
-    fn every_fg_stitch_call_passes_its_error_through_fg_stitch_failure() {
-        let src = prod_src();
-        assert_eq!(src.matches("fg_stitch_failure(fg, e)").count(), 4);
-        let mount = between(src, "fn fg_stitch_ikv(", "fn fg_stitch_ikv_slice(");
-        let slice = between(src, "fn fg_stitch_ikv_slice(", "enum DecodeMode");
-        for (f, call) in [
-            (mount, "stitch_ikv_into_kv256k("),
-            (mount, "stitch_mounted_ikvs_checked("),
-            (slice, "stitch_ikv_slice_kv256k("),
-            (slice, "stitch_ikv_slice_dense("),
-        ] {
-            let at = f.find(call).unwrap_or_else(|| panic!("missing {call}"));
-            let stmt = &f[at..at + f[at..].find(';').expect("statement end")];
-            assert!(stmt.contains(".map_err(|e| fg_stitch_failure(fg, e))?"), "{call}: {stmt}");
-        }
-    }
-
-    /// The sparse prefill latches `gpu_failed` on any pool error past the window check (the session may be ahead of
-    /// `fg.pos`), before it returns the error with the `/clear` advice.
-    #[test]
-    fn sparse_prefill_pool_error_latches_the_flag() {
-        let src = prod_src();
-        let f = between(src, "fn fg_prefill(", "fn ensure_system_initialized");
-        let arm = between(f, "let out_first = match pooled {", "fg.pos = sb.sess.pos;");
-        let latch = arm.find("fg.gpu_failed = true;").expect("latch");
-        assert!(latch < arm.find("return Err(").expect("return"), "{arm}");
-        assert!(arm.contains("run /clear"), "{arm}");
-    }
-
-    /// Nothing moved: the framing comes back. Something moved: the half-open message latches the flag.
+    /// Nothing moved: the framing comes back and the message is untouched. Something moved: the half-open message latches
+    /// and the report carries the advice once. Already latched: the report is left as it is.
     #[test]
     fn abandon_turn_restores_framing_or_latches() {
         let mut fg = FgState::new(4096, 0.5, 1.0);
@@ -2820,157 +2779,95 @@ mod gpu_failure_tests {
         // as fg_prefill / the command would have: pending consumed, close flag cleared, then a clean refusal
         fg.pending = None;
         fg.needs_close_model = false;
-        fg.abandon_turn(mark);
-        assert_eq!((fg.pending, fg.needs_close_model, fg.gpu_failed), (Some(9), true, false));
+        let m = fg.abandon_turn(mark, "mounting z would exceed ctx".to_string());
+        assert_eq!(m, "mounting z would exceed ctx");
+        assert_eq!((fg.pending, fg.needs_close_model, fg.needs_clear.is_some()), (Some(9), true, false));
 
         let mark = fg.turn_mark();
         fg.pos += 5; // an earlier step of the turn advanced the state
         fg.pending = None;
-        fg.abandon_turn(mark);
-        assert!(fg.gpu_failed);
+        let m = fg.abandon_turn(mark, "mounting y would exceed ctx".to_string());
+        assert_eq!(m, format!("mounting y would exceed ctx. {CLEAR_ADVICE}"));
+        assert_eq!(fg.needs_clear.as_deref(), Some("mounting y would exceed ctx"));
 
-        // an already latched failure is left alone
+        // an already latched failure: the first report carried the advice, later ones are not extended, framing is left
         let mut fg = FgState::new(4096, 0.5, 1.0);
-        fg.gpu_failed = true;
+        fg.latch("first".to_string());
         fg.pending = Some(1);
         let mark = fg.turn_mark();
+        fg.pos = 2;
         fg.pending = None;
-        fg.abandon_turn(mark);
+        assert_eq!(fg.abandon_turn(mark, "later".to_string()), "later");
         assert_eq!(fg.pending, None);
+        assert_eq!(fg.needs_clear.as_deref(), Some("first"));
     }
 
-    /// `fg_prefill` checks the window before it takes `pending`, so a refused turn leaves the framing alone.
+    /// The window is checked before `pending` is taken, so a refused turn leaves the framing alone.
     #[test]
     fn prefill_checks_the_window_before_taking_pending() {
-        let src = prod_src();
-        let f = between(src, "fn fg_prefill(", "fn ensure_system_initialized");
-        let win = f.find("context window full").expect("window check");
-        assert!(win < f.find("fg.pending.take()").expect("take"), "window check first");
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        fg.pos = 90;
+        fg.pending = Some(5);
+        let err = take_prefill_tokens(&mut fg, &[1, 2, 3, 4, 5, 6, 7, 8], 100).unwrap_err();
+        assert!(err.contains("context window full"), "{err}");
+        assert_eq!(fg.pending, Some(5), "a refused turn keeps the pending token");
+        let (all, added) = take_prefill_tokens(&mut fg, &[1, 2], 100).unwrap().expect("tokens");
+        assert_eq!((all, added, fg.pending), (vec![5, 1, 2], 1, None));
+        assert!(take_prefill_tokens(&mut fg, &[], 100).unwrap().is_none());
+    }
+}
+
+/// Source-text checks for the engine-bound failure paths, which no test can reach without an engine and a way to make a
+/// command buffer fail. They stand in for the injection tests listed in the q40r.3 hand-back and go when those exist.
+#[cfg(test)]
+mod engine_bound_pins {
+    /// The production half of this file (the test modules mention the same names).
+    fn prod_src() -> &'static str {
+        let s = include_str!("worker.rs");
+        &s[..s.find("\n#[cfg(test)]\nmod ").expect("test module")]
     }
 
-    /// The sparse step-error arm behaves like the dense one: `fail_generation` (one `Error`, flag set) and `return`, with
-    /// no fall-through to `dec.finish()` and `TurnComplete`.
+    /// Text of `src` from the first `from` to the next `to` after it.
+    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+        let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
+        let b = a + src[a..].find(to).unwrap_or_else(|| panic!("missing {to:?} after {from:?}"));
+        &src[a..b]
+    }
+
+    /// The sparse prefill latches on any pool error past the window check (the session may be ahead of `fg.pos`), and
+    /// returns the latched text.
+    #[test]
+    fn sparse_prefill_pool_error_latches() {
+        let f = between(prod_src(), "fn fg_prefill(", "fn ensure_system_initialized");
+        assert!(f.contains("Err(e) => return Err(fg.latch(e)),"), "{f}");
+    }
+
+    /// The sparse system-prompt load: an `Err` from the calibration or the session load latches (so the failed init is
+    /// refused until `/clear`).
+    #[test]
+    fn system_init_pool_calls_latch() {
+        let f = between(prod_src(), "fn ensure_system_initialized(", "/// Mount an `.ikv` cartridge");
+        for call in ["calibrate_dc_mean_from_engine_checked(", "load_session_from_engine_checked("] {
+            let stmt = between(f, call, ";");
+            assert!(stmt.contains(".map_err(|m| fg.latch("), "{call} Err must latch: {stmt}");
+        }
+    }
+
+    /// The sparse step-error arm behaves like the dense one: `fail_generation` and `return`, with no fall-through to
+    /// `dec.finish()` and `TurnComplete`.
     #[test]
     fn sparse_step_error_fails_the_generation_and_returns() {
-        let src = prod_src();
-        let arm = between(src, "fail_generation(fg, evt_tx, n, &format!(\"Kv256k step error", "}\n            }\n        }\n        fg.pending");
+        let arm = between(
+            prod_src(),
+            "fail_generation(fg, evt_tx, n, &format!(\"Kv256k step error",
+            "}\n            }\n        }\n        fg.pending",
+        );
         assert!(arm.contains("return;") && !arm.contains("break"), "{arm}");
-        // what fail_generation does with it: one Error, flag latched, no TurnComplete
-        let (tx, rx) = mpsc::channel();
-        let mut fg = FgState::new(4096, 0.5, 1.0);
-        fail_generation(&mut fg, &tx, 2, "Kv256k step error: x");
-        drop(tx);
-        let evs: Vec<WorkerEvent> = rx.iter().collect();
-        assert_eq!(evs.len(), 1);
-        assert!(matches!(evs[0], WorkerEvent::Error(_)) && fg.gpu_failed);
-    }
-
-    /// Scope: the production code of this file (worker.rs, only reached from the worker thread) may not call an engine wait
-    /// or a pool step that aborts on a Metal failure: `fatal()` skips the terminal restore. It does not read the ikv.rs
-    /// helpers the worker calls (`ikv_zero_cs_slots_is_checked` covers the one pool call there that has a checked variant),
-    /// and the batch commands live in other files and keep the aborting calls. The ikv.rs stitch helpers are guarded by
-    /// `ikv_zero_cs_slots_is_checked` (`zero_cs_slots`, and `append_fp16_kv_from_engine` since bead xf53); no known abort
-    /// remains on the sparse TUI paths.
-    #[test]
-    fn worker_has_no_aborting_engine_or_pool_calls() {
-        let src = prod_src();
-        for bad in [
-            "eng.wait_step(",
-            ".wait_ok(",
-            ".check_ok(",
-            ".check_final_ok(",
-            ".step_one(",
-            ".step_single_logits(",
-            ".prefill_append_chunked(",
-            ".load_session_from_engine(",
-            ".calibrate_dc_mean_from_engine(",
-        ] {
-            assert!(!src.contains(bad), "the TUI worker calls the aborting {bad}");
-        }
-        for (good, n) in [
-            (".step_one_checked(", 4),
-            (".step_single_logits_checked(", 3),
-            (".prefill_append_chunked_checked(", 1),
-            (".load_session_from_engine_checked(", 1),
-            (".calibrate_dc_mean_from_engine_checked(", 1),
-        ] {
-            assert_eq!(src.matches(good).count(), n, "{good}");
-        }
-    }
-
-    /// The sparse `.ikv` slice stitch is reached only from the TUI worker (`fg_stitch_ikv_slice`), so its CS-slot zeroing
-    /// must be the checked call, with the failure reported as `touched` (the slice is already appended by then). The same
-    /// holds for the pool append in both sparse stitch helpers (`stitch_ikv_into_kv256k`, used by `/mount` and the
-    /// `MountIkv` tool, and `stitch_ikv_slice_kv256k`; bead xf53): three checked calls, each reported as `touched`, and
-    /// no aborting `append_fp16_kv_from_engine(` anywhere in ikv.rs production code (no batch command calls it).
-    #[test]
-    fn ikv_zero_cs_slots_is_checked() {
-        let ikv = include_str!("../ikv.rs");
-        let ikv = &ikv[..ikv.find("#[cfg(test)]").expect("test module")];
-        assert!(!ikv.contains(".zero_cs_slots("), "ikv.rs calls the aborting zero_cs_slots");
-        assert!(!ikv.contains(".append_fp16_kv_from_engine("), "ikv.rs calls the aborting append_fp16_kv_from_engine");
-        let checked = ".append_fp16_kv_from_engine_checked(";
-        assert_eq!(ikv.matches(checked).count(), 3, "the three sparse stitch appends are checked");
-        for (i, _) in ikv.match_indices(checked) {
-            let stmt = &ikv[i..i + ikv[i..].find(';').expect("statement end")];
-            assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
-        }
-        let f = between(ikv, "pub fn stitch_ikv_slice_kv256k(", "// ====");
-        let stmt = between(f, "zero_cs_slots_checked(", ";");
-        assert!(stmt.contains(".map_err(StitchErr::touched)"), "{stmt}");
-    }
-
-    /// The helper every dense wait goes through waits the final buffer and the `--kv-disk` intermediates with one checking
-    /// call; it must not go back to `wait_check` followed by the aborting `wait_step`.
-    #[test]
-    fn wait_step_checked_uses_the_checking_engine_wait() {
-        let src = prod_src();
-        let f = between(src, "fn wait_step_checked(", "/// Error text for a failed GPU wait");
-        assert!(f.contains("eng.wait_step_check(cb)"), "{f}");
-        assert!(!f.contains("wait_step(") && !f.contains("wait_check"), "{f}");
-    }
-
-    /// The sparse system-prompt load: the DC-mean calibration and the session load are checked, and an `Err` from either
-    /// latches `gpu_failed` through `fg_gpu_failure` (so the failed init is refused until `/clear`).
-    #[test]
-    fn system_init_pool_calls_are_checked_and_latch() {
-        let src = prod_src();
-        let f = between(src, "fn ensure_system_initialized(", "/// Mount an `.ikv` cartridge");
-        for call in ["calibrate_dc_mean_from_engine_checked(", "load_session_from_engine_checked("] {
-            // Each call's own statement (up to its `;`), which holds its `map_err` closure and nothing of the next call.
-            let stmt = between(f, call, ";");
-            assert!(stmt.contains(".map_err(|m| fg_gpu_failure(fg,"), "{call} Err must latch: {stmt}");
-        }
-    }
-
-    /// The chunked dense prefill waits only the last buffer and then drops its log, so it reads the log with `check_final`
-    /// (a buffer still pending is a failure there, not silently dropped).
-    #[test]
-    fn chunked_prefill_reads_its_log_with_check_final() {
-        let src = prod_src();
-        let f = between(src, "fn fg_prefill(", "fn ensure_system_initialized");
-        assert!(f.contains("log.check_final()"), "{f}");
-        assert!(!f.contains("log.check()"), "{f}");
-    }
-
-    /// `/clear` fully recovers a poisoned sparse session: `ClearSession` runs `reset_session` (which clears the poison and
-    /// frees what the failed call left attached) before `fg.clear` lifts `gpu_failed`; the switch to the dense backend does
-    /// the same; the switch to sparse builds a fresh session.
-    #[test]
-    fn clear_resets_the_sparse_session_before_lifting_the_flag() {
-        let src = prod_src();
-        let c = between(src, "WorkerCmd::ClearSession =>", "WorkerCmd::MountFile");
-        let r = c.find("sb.pool.reset_session(&mut sb.sess)").expect("ClearSession resets the sparse session");
-        let dc = c.find("sb.pool.clear_dc_mean()").expect("ClearSession drops the DC mean");
-        assert!(r < dc && dc < c.find("fg.clear(&eng)").expect("clear"), "{c}");
-        let d = between(src, "if let Some(mut sb) = sparse.take()", "let new_ctx = eng.max_ctx;");
-        assert!(d.find("reset_session(&mut sb.sess)").expect("dense switch resets") < d.find("fg.clear(&eng)").expect("clear"), "{d}");
-        let sparse_on = between(src, "} else if want_sparse {", "} else {\n                        if let Some(mut sb)");
-        assert!(sparse_on.contains("init_sparse_backend("), "{sparse_on}");
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // model-backed checks run once from the command line: an abort is the right failure
 mod gpu_verify_tests {
     use super::*;
     use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
@@ -3354,6 +3251,7 @@ mod gpu_verify_tests {
                     &out_p.to_string_lossy(),
                     3,
                     true,
+                    crate::ikv::OnGpuFailure::Abort,
                 )
                 .expect("pack fallback ikv");
                 eng.shrink_kv();
@@ -3629,6 +3527,7 @@ mod gpu_verify_tests {
             &tmp_ikv_str,
             KV_FMT_WHT_K3V2,
             true,
+            OnGpuFailure::Abort,
         )
         .expect("pack tui.rs .ikv");
         eng.shrink_kv();

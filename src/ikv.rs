@@ -21,7 +21,7 @@
 //!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
 
 use inkling::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
-use inkling::metal::{fatal, CmdBuf, CmdBufWait};
+use inkling::metal::{fatal, wait_mode, CmdBuf, CmdBufWait};
 use inkling::kv256k::{Kv256kPool, Kv256kSession};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
@@ -1620,23 +1620,23 @@ fn collect_input_document(input_path: &str) -> Result<(String, String, usize, us
 // Prefill & Streaming `.ikv` Cartridge Compiler
 // =============================================================================
 
-/// Wait for `cb` and check its status. `abort`: a GPU failure ends the process (the command-line commands, where a failed
-/// buffer must never turn into a wrong result with exit 0). Not `abort`: it comes back as an `Err`, for the TUI worker,
-/// where `fatal()` would skip the terminal restore and could orphan a running tool process.
-fn wait_cb(cb: &CmdBuf, abort: bool) -> Result<(), String> {
-    if abort {
-        cb.wait_ok();
-        Ok(())
-    } else {
-        cb.wait_check()
+/// What a GPU failure in a wait does. `Abort`: the process ends (the command-line commands, where a failed buffer must never
+/// turn into a wrong result with exit 0). `Return`: it comes back as an `Err`, for the TUI worker, where `fatal()` would
+/// skip the terminal restore and could orphan a running tool process.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OnGpuFailure {
+    Abort,
+    Return,
+}
+
+impl OnGpuFailure {
+    fn wait(self, cb: &CmdBuf) -> Result<(), String> {
+        wait_mode(cb, self == OnGpuFailure::Return)
     }
 }
 
-pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
-    prefill_chunks_impl(eng, toks, p0, logits_end, true).unwrap_or_else(|m| fatal(&m));
-}
-
-fn prefill_chunks_impl(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool, abort: bool) -> Result<(), String> {
+/// Prefill `toks` at `p0` in chunks, waiting each one with the status check. A GPU failure is the `Err`.
+fn prefill_chunks_checked(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) -> Result<(), String> {
     if toks.is_empty() {
         return Ok(());
     }
@@ -1649,10 +1649,15 @@ fn prefill_chunks_impl(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool, 
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p0 + off, t, logits_end && (off + t == toks.len()), false);
         cb.commit();
-        wait_cb(&cb, abort)?;
+        cb.wait_check()?;
         off += t;
     }
     Ok(())
+}
+
+/// `prefill_chunks_checked` for the command-line commands: a GPU failure ends the process.
+pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
+    prefill_chunks_checked(eng, toks, p0, logits_end).unwrap_or_else(|m| fatal(&m));
 }
 
 pub(crate) struct PackMetrics {
@@ -1691,7 +1696,8 @@ pub(crate) enum PackOutcome {
 
 /// Core streaming cartridge packer: prefills `file_toks` (optionally prefixed with `CANONICAL_SINK_PREFIX`
 /// which is stripped on write), computes per-head DC key means, streams Full pages + PageSketches +
-/// SWA tail + CS tail directly to `out_path` atomically.
+/// SWA tail + CS tail directly to `out_path` atomically. `on_failure`: what a failed GPU wait does (the TUI worker's
+/// `/mount` compile passes `Return`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_tokens_to_ikv(
     eng: &Engine,
@@ -1702,36 +1708,7 @@ pub(crate) fn pack_tokens_to_ikv(
     out_path: &str,
     kv_format: u32,
     prefix_conditioned: bool,
-) -> Result<PackMetrics, String> {
-    pack_whole(eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, true)
-}
-
-/// `pack_tokens_to_ikv` for the TUI worker (`/mount` compiling in the foreground): a GPU failure is returned, not an abort.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_tokens_to_ikv_checked(
-    eng: &Engine,
-    tk: &Tokenizer,
-    file_toks: &[u32],
-    source_name: &str,
-    content_hash: u64,
-    out_path: &str,
-    kv_format: u32,
-    prefix_conditioned: bool,
-) -> Result<PackMetrics, String> {
-    pack_whole(eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_whole(
-    eng: &Engine,
-    tk: &Tokenizer,
-    file_toks: &[u32],
-    source_name: &str,
-    content_hash: u64,
-    out_path: &str,
-    kv_format: u32,
-    prefix_conditioned: bool,
-    abort: bool,
+    on_failure: OnGpuFailure,
 ) -> Result<PackMetrics, String> {
     static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
     match pack_impl(
@@ -1746,7 +1723,7 @@ fn pack_whole(
         eng.chunk.min(4096),
         &NEVER_PREEMPT,
         |_, _| {},
-        abort,
+        on_failure,
     )? {
         PackOutcome::Done(m) => Ok(m),
         PackOutcome::Preempted => Err("unexpected preemption in non-preemptible pack".into()),
@@ -1776,11 +1753,10 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
 ) -> Result<PackOutcome, String> {
     pack_impl(
         eng, tk, file_toks, source_name, content_hash, out_path, kv_format, prefix_conditioned, chunk_toks, should_preempt,
-        on_progress, false,
+        on_progress, OnGpuFailure::Return,
     )
 }
 
-/// `abort`: see `wait_cb`.
 #[allow(clippy::too_many_arguments)]
 fn pack_impl(
     eng: &Engine,
@@ -1794,7 +1770,7 @@ fn pack_impl(
     chunk_toks: usize,
     should_preempt: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize),
-    abort: bool,
+    on_failure: OnGpuFailure,
 ) -> Result<PackOutcome, String> {
     if should_preempt.load(Ordering::Acquire) {
         return Ok(PackOutcome::Preempted);
@@ -1849,7 +1825,7 @@ fn pack_impl(
             let cb = eng.gpu.cmd();
             eng.encode_prefill(&cb, off, t, false, false);
             cb.commit();
-            if let Err(e) = wait_cb(&cb, abort) {
+            if let Err(e) = on_failure.wait(&cb) {
                 eng.release_batch();
                 eng.tail.set(prev_tail);
                 return Err(e);
@@ -1871,7 +1847,7 @@ fn pack_impl(
         let cb = eng.gpu.cmd();
         eng.encode_prefill(&cb, p_len + off, t, false, false);
         cb.commit();
-        if let Err(e) = wait_cb(&cb, abort) {
+        if let Err(e) = on_failure.wait(&cb) {
             eng.release_batch();
             eng.tail.set(prev_tail);
             return Err(e);
@@ -2529,28 +2505,38 @@ fn pack_impl(
 
 /// A stitch failure, with whether it may already have changed live foreground state. `touched` is set only on the code
 /// paths that write into live state (the dense SWA ring and conv-state, a Kv256k session); validation and scratch-only
-/// errors are clean. A bare `String` converts to a clean error, so `?` on the read and check steps stays as it was.
+/// errors are `clean`. There is no `From<String>`: a bare `?` on a step that writes live state does not compile, so each
+/// site says which kind its failure is. The fields are private so a consumer cannot read the text and drop the flag by
+/// accident; the worker's one reader is `fg_stitch_failure`.
 #[derive(Debug)]
 pub struct StitchErr {
-    pub msg: String,
-    pub touched: bool,
+    msg: String,
+    touched: bool,
 }
 
 impl StitchErr {
-    fn touched(msg: String) -> Self {
-        Self { msg, touched: true }
-    }
-}
-
-impl From<String> for StitchErr {
-    fn from(msg: String) -> Self {
+    /// Nothing live was written before this failure.
+    pub(crate) fn clean(msg: String) -> Self {
         Self { msg, touched: false }
     }
-}
 
-impl From<StitchErr> for String {
-    fn from(e: StitchErr) -> Self {
-        e.msg
+    /// Live state may already differ from before the call.
+    pub(crate) fn touched(msg: String) -> Self {
+        Self { msg, touched: true }
+    }
+
+    /// `clean` or `touched` by a running flag, for a step that is clean until an earlier one has written.
+    fn flagged(msg: String, touched: bool) -> Self {
+        Self { msg, touched }
+    }
+
+    pub(crate) fn is_touched(&self) -> bool {
+        self.touched
+    }
+
+    /// The text, without the flag: for a caller that has no live state to protect (the command-line commands).
+    pub(crate) fn into_msg(self) -> String {
+        self.msg
     }
 }
 
@@ -2571,32 +2557,14 @@ pub(crate) struct StitchTiming {
 
 /// Mount & stitch `cartridges` sequentially starting at global position `start_pos` in `eng`.
 /// Assumes `eng.reserve(final_total_ctx, false)` has ALREADY been called so `swa_cap` never resizes mid-stitch!
+/// A GPU failure in the seam recompute is returned, not an abort (the TUI worker cannot afford `fatal()`): `eng.tail` is
+/// restored first, and the session needs `/clear` since KV past the stitch point is unreliable. The command-line commands
+/// turn the error into text with `StitchErr::into_msg`.
 pub(crate) fn stitch_mounted_ikvs(
     eng: &Engine,
     cartridges: &[MountedIkv],
     start_pos: usize,
     recompute_seam: usize,
-) -> Result<StitchTiming, String> {
-    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, true).map_err(String::from)
-}
-
-/// `stitch_mounted_ikvs` for the TUI worker: a GPU failure in the seam recompute is returned, not an abort. `eng.tail` is
-/// restored first; the session needs `/clear` since KV past the stitch point is unreliable.
-pub(crate) fn stitch_mounted_ikvs_checked(
-    eng: &Engine,
-    cartridges: &[MountedIkv],
-    start_pos: usize,
-    recompute_seam: usize,
-) -> Result<StitchTiming, StitchErr> {
-    stitch_mounted_impl(eng, cartridges, start_pos, recompute_seam, false)
-}
-
-fn stitch_mounted_impl(
-    eng: &Engine,
-    cartridges: &[MountedIkv],
-    start_pos: usize,
-    recompute_seam: usize,
-    abort: bool,
 ) -> Result<StitchTiming, StitchErr> {
     let total_file_toks: usize = cartridges.iter().map(|c| c.n_tokens()).sum();
     let total_end = start_pos + total_file_toks;
@@ -2626,7 +2594,7 @@ fn stitch_mounted_impl(
         if recompute_seam == 0 {
             let t0 = Instant::now();
             // 1. Mount Full KV (all tokens of this file)
-            disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, 0).map_err(|e| StitchErr { msg: e, touched })?;
+            disk_bytes_read += cart.mount_full_into_engine(eng, g_cur, 0).map_err(|e| StitchErr::flagged(e, touched))?;
 
             // 2. Mount SWA tail ONLY if this file overlaps the live [total_end - 1024 .. total_end) window!
             let ov_start = g_cur.max(swa_win_start);
@@ -2648,12 +2616,10 @@ fn stitch_mounted_impl(
             // Seam refresh path: recompute first `s_n` boundary tokens of this file with real preceding context!
             let s_n = recompute_seam.min(f_len);
             let t_s = Instant::now();
-            let seam_toks = cart.read_tokens_prefix(s_n).map_err(|e| StitchErr { msg: e, touched })?;
-            if let Err(e) = prefill_chunks_impl(eng, &seam_toks, g_cur, false, abort) {
+            let seam_toks = cart.read_tokens_prefix(s_n).map_err(|e| StitchErr::flagged(e, touched))?;
+            if let Err(e) = prefill_chunks_checked(eng, &seam_toks, g_cur, false) {
                 eng.tail.set(prev_tail);
-                return Err(StitchErr::touched(format!(
-                    "seam recompute stopped: {e}. The context is no longer reliable; run /clear."
-                )));
+                return Err(StitchErr::touched(format!("seam recompute stopped: {e}")));
             }
             touched = true;
             seam_ms += t_s.elapsed().as_secs_f64() * 1e3;
@@ -2717,23 +2683,21 @@ pub(crate) fn stitch_ikv_into_kv256k(
 ) -> Result<StitchTiming, StitchErr> {
     let f_len = cart.n_tokens();
     if f_len == 0 {
-        return Err("cannot mount empty .ikv cartridge".to_string().into());
+        return Err(StitchErr::clean("cannot mount empty .ikv cartridge".to_string()));
     }
     let start_pos = sess.pos;
     let end_pos = start_pos + f_len;
     if end_pos + 64 >= pool.cfg.max_ctx {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "mounting {} ({f_len} tok) would exceed Kv256k ctx {} (current {})",
             cart.header.source_name, pool.cfg.max_ctx, start_pos
-        )
-        .into());
+        )));
     }
     if f_len > eng.max_ctx {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "cartridge {} ({f_len} tok) exceeds transient unpack capacity ({} tok)",
             cart.header.source_name, eng.max_ctx
-        )
-        .into());
+        )));
     }
 
     let t0 = Instant::now();
@@ -2742,7 +2706,7 @@ pub(crate) fn stitch_ikv_into_kv256k(
 
     let mut disk_bytes_read = 0u64;
     // 1. Unpack Full KV into transient `eng.kv_full[0..f_len)`
-    disk_bytes_read += cart.mount_full_into_engine(eng, 0, 0)?;
+    disk_bytes_read += cart.mount_full_into_engine(eng, 0, 0).map_err(StitchErr::clean)?;
 
     // 2. Unpack SWA tail for global range `[swa_first .. end_pos)` into `eng.kv_swa` at `p % EXT`
     let swa_win_start = end_pos.saturating_sub(EXT);
@@ -2750,17 +2714,19 @@ pub(crate) fn stitch_ikv_into_kv256k(
     let swa_nkeys = end_pos - swa_first;
     let swa_loc_start = swa_first - start_pos;
     if swa_nkeys > 0 {
-        disk_bytes_read += cart.mount_swa_range_into_engine(eng, start_pos, swa_loc_start, f_len)?;
+        disk_bytes_read += cart
+            .mount_swa_range_into_engine(eng, start_pos, swa_loc_start, f_len)
+            .map_err(StitchErr::clean)?;
     }
 
     // 3. Unpack CS tail into `eng.cs`
-    disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+    disk_bytes_read += cart.mount_cs_into_engine(eng).map_err(StitchErr::clean)?;
 
     // 4. Compress & append straight into `Kv256kPool` (with shared `pool.k_dc_mean`, `WHT-2bit-sketch`,
     //    Tiered-SWA graduation, and FP16 CS rotation!)
     // Steps 1-3 only fill `eng` scratch. From here the session is written (conv-state slot, page lists) and the page
     // allocations that can fail run before `sess.pos` moves, so an error leaves it half-appended.
-    // Checked call (bead xf53): a failure poisons `sess` and is returned as `touched`; the worker latches `gpu_failed` and
+    // Checked call: a failure poisons `sess` and is returned as `touched`; the worker latches the failure and
     // `/clear` runs `reset_session`. Only the TUI worker reaches this function, so the checked call is unconditional.
     pool.append_fp16_kv_from_engine_checked(sess, 0, f_len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
 
@@ -2976,34 +2942,31 @@ pub fn stitch_ikv_slice_dense(
 ) -> Result<SliceStitchStats, StitchErr> {
     let n_toks = cart.n_tokens();
     if t_start >= t_end || t_end > n_toks {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
             cart.header.source_name
-        )
-        .into());
+        )));
     }
     let len = t_end - t_start;
     if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
-        )
-        .into());
+        )));
     }
     let end_pos = pos + len;
     if end_pos + 64 > eng.max_ctx {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "stitching {} slice ({len} tok) exceeds dense ctx {} (current {pos})",
             cart.header.source_name, eng.max_ctx
-        )
-        .into());
+        )));
     }
 
     let t0 = Instant::now();
     eng.reserve(end_pos.max(EXT).min(eng.max_ctx), true);
 
     let (pages_read, mut disk_bytes_read) =
-        cart.mount_full_slice_into_engine(eng, pos, t_start, t_end)?;
-    let slice_toks = cart.read_tokens_range(t_start, t_end)?;
+        cart.mount_full_slice_into_engine(eng, pos, t_start, t_end).map_err(StitchErr::clean)?;
+    let slice_toks = cart.read_tokens_range(t_start, t_end).map_err(StitchErr::clean)?;
     eng.set_tokens(pos, &slice_toks);
 
     if load_eof_swa_and_cs {
@@ -3047,34 +3010,30 @@ pub fn stitch_ikv_slice_kv256k(
 ) -> Result<SliceStitchStats, StitchErr> {
     let n_toks = cart.n_tokens();
     if t_start >= t_end || t_end > n_toks {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "invalid slice [{t_start}..{t_end}) for {} ({n_toks} tok)",
             cart.header.source_name
-        )
-        .into());
+        )));
     }
     let len = t_end - t_start;
     if load_eof_swa_and_cs && !(t_end == n_toks && (len >= EXT || t_start == 0)) {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "load_eof_swa_and_cs requires EOF slice with len >= {EXT} or t_start == 0 (got [{t_start}..{t_end}) / {n_toks})"
-        )
-        .into());
+        )));
     }
     let start_pos = sess.pos;
     let end_pos = start_pos + len;
     if end_pos + 64 >= pool.cfg.max_ctx {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "stitching {} slice ({len} tok) exceeds Kv256k ctx {} (current {start_pos})",
             cart.header.source_name, pool.cfg.max_ctx
-        )
-        .into());
+        )));
     }
     if len > eng.max_ctx {
-        return Err(format!(
+        return Err(StitchErr::clean(format!(
             "slice {} ({len} tok) exceeds transient unpack capacity ({} tok)",
             cart.header.source_name, eng.max_ctx
-        )
-        .into());
+        )));
     }
 
     let t0 = Instant::now();
@@ -3082,7 +3041,7 @@ pub fn stitch_ikv_slice_kv256k(
 
     // 1. Unpack ONLY overlapping pages of `[t_start..t_end)` into transient `eng.kv_full[0..len)`
     let (pages_read, mut disk_bytes_read) =
-        cart.mount_full_slice_into_engine(eng, 0, t_start, t_end)?;
+        cart.mount_full_slice_into_engine(eng, 0, t_start, t_end).map_err(StitchErr::clean)?;
 
     // 2. Append into `Kv256kPool` (handling arbitrary `start_pos % pt` & summarizing completed pages)
     if load_eof_swa_and_cs {
@@ -3091,10 +3050,11 @@ pub fn stitch_ikv_slice_kv256k(
         let swa_nkeys = end_pos - swa_first;
         let swa_loc_start = t_start + (swa_first - start_pos);
         if swa_nkeys > 0 {
-            disk_bytes_read +=
-                cart.mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)?;
+            disk_bytes_read += cart
+                .mount_swa_slice_into_engine(eng, start_pos, t_start, swa_loc_start, t_end)
+                .map_err(StitchErr::clean)?;
         }
-        disk_bytes_read += cart.mount_cs_into_engine(eng)?;
+        disk_bytes_read += cart.mount_cs_into_engine(eng).map_err(StitchErr::clean)?;
         // Steps up to here only fill `eng` scratch; the append writes the session and can fail before `sess.pos` moves.
         pool.append_fp16_kv_from_engine_checked(sess, 0, len, swa_first, swa_nkeys, true).map_err(StitchErr::touched)?;
     } else {
@@ -3293,6 +3253,7 @@ pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &st
         out_path,
         kv_format,
         true,
+        OnGpuFailure::Abort,
     ) {
         Ok(m) => {
             let pf_tps = m.n_tokens as f64 / (m.prefill_ms / 1e3).max(1e-9);
@@ -3418,8 +3379,9 @@ pub fn run_kv_read(
     let st = match stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam) {
         Ok(s) => s,
         Err(e) => {
+            // A failed stitch (a seam GPU failure included) must not look like a finished read: exit non-zero.
             eprintln!("[ikv] stitch failed: {e}");
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -3583,6 +3545,7 @@ fn decode_tokens_string(tk: &Tokenizer, toks: &[u32]) -> String {
 /// Evaluate teacher-forced KL & argmax on `d` steps + capture `gen_len` free-running greedy tokens.
 /// Expects `eng` KV+CS to be positioned right at `q_start` (immediately before `q_toks`).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::disallowed_methods)] // command-line batch run: an abort on a GPU failure is the wanted failure
 fn eval_stitched_against_gt(
     eng: &Engine,
     tk: &Tokenizer,
@@ -3658,6 +3621,7 @@ fn eval_stitched_against_gt(
 /// 2. 3-file standalone multi-file `.ikv` stitching + cross-file needle recall across FP16 / WHT_K3V2,
 ///    `seam = 0` vs `seam = 16`, and standalone vs prefix-conditioned (sink-stripped) cartridges.
 /// 3. 256K archive size & RAM mount projection table.
+#[allow(clippy::disallowed_methods)] // command-line batch run: an abort on a GPU failure is the wanted failure
 pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     if eng.kv8 || eng.tier_on() {
         eprintln!("[ikv-check] error: requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)");
@@ -3703,6 +3667,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
         &rt_path,
         KV_FMT_FP16,
         false,
+        OnGpuFailure::Abort,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -3882,7 +3847,7 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
                 fnv1a_bytes(doc.as_bytes()),
                 &p,
                 kv_fmt,
-                pc,
+                pc, OnGpuFailure::Abort,
             )?;
             tot_disk += m.ikv_file_bytes;
             tot_raw += m.raw_fp16_bytes;
@@ -4479,88 +4444,5 @@ mod tests {
                 assert_eq!(sub_toks, &tokens[ts..te]);
             }
         }
-    }
-}
-
-/// Source-text pins for `StitchErr::touched` (bead xzno). A bare `?` on a stitch call that writes live session state
-/// compiles, because `From<String> for StitchErr` gives `touched: false`; the worker would then treat a half-written
-/// ring, conv-state or session as clean and not latch `gpu_failed`. These tests read this file's production half and
-/// check each such statement for its own marker.
-#[cfg(test)]
-mod touched_pin_tests {
-    const TOUCHED: &str = ".map_err(StitchErr::touched)";
-    /// The running-flag form, used on the calls that are clean until an earlier step has set `touched`.
-    const FLAG: &str = "StitchErr { msg: e, touched }";
-
-    fn prod() -> &'static str {
-        let s = include_str!("ikv.rs");
-        &s[..s.find("#[cfg(test)]").expect("test module")]
-    }
-
-    /// Text of `src` from the first `from` to the next `to` after it.
-    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
-        let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
-        let b = a + src[a..].find(to).unwrap_or_else(|| panic!("missing {to:?} after {from:?}"));
-        &src[a..b]
-    }
-
-    /// The statement that starts at each occurrence of `call` in `f`, up to its `;`.
-    fn stmts<'a>(f: &'a str, call: &str) -> Vec<&'a str> {
-        let v: Vec<&str> = f
-            .match_indices(call)
-            .map(|(i, _)| &f[i..i + f[i..].find(';').expect("statement end")])
-            .collect();
-        assert!(!v.is_empty(), "missing {call:?}");
-        v
-    }
-
-    fn all_touched(f: &str, call: &str, n: usize) {
-        let v = stmts(f, call);
-        assert_eq!(v.len(), n, "{call}");
-        for s in v {
-            assert!(s.contains(TOUCHED), "{call} must be reported as touched: {s}");
-        }
-    }
-
-    /// `stitch_mounted_impl` (the dense `/mount` and `MountIkv` path): the SWA ring and conv-state mounts and the seam
-    /// refresh write live state and are `touched`; the full-KV mount and token read use the running flag, which the SWA, CS
-    /// and seam steps set first.
-    #[test]
-    fn dense_mount_sites_report_touched() {
-        let f = between(prod(), "fn stitch_mounted_impl(", "pub(crate) fn stitch_ikv_into_kv256k(");
-        all_touched(f, "mount_swa_range_into_engine(eng, g_cur, loc_start, f_len)", 1);
-        all_touched(f, "mount_swa_range_into_engine(eng, g_cur, loc_from, f_len)", 1);
-        all_touched(f, "mount_cs_into_engine(eng)", 2);
-        all_touched(f, "mount_full_into_engine(eng, g_cur, s_n)", 1);
-        for call in ["mount_full_into_engine(eng, g_cur, 0)", "read_tokens_prefix(s_n)"] {
-            for s in stmts(f, call) {
-                assert!(s.contains(FLAG), "{call} must use the running flag: {s}");
-            }
-        }
-        let seam = between(f, "prefill_chunks_impl(", "seam_ms +=");
-        assert!(seam.contains("StitchErr::touched(format!(") && seam.contains("touched = true;"), "{seam}");
-        // the flag is set before the first write that can fail, in both branches
-        let ring = between(f, "touched = true; // overwrites live ring entries", "mount_swa_range_into_engine(");
-        assert!(!ring.contains("mount_"), "{ring}");
-        let last = between(f, "if is_last {", "mount_cs_into_engine(eng)");
-        assert!(last.contains("touched = true;"), "{last}");
-    }
-
-    /// `stitch_ikv_slice_dense` (the `MountIkvChain` dense path): the EOF slice overwrites the live ring and conv-state.
-    #[test]
-    fn dense_slice_sites_report_touched() {
-        let f = between(prod(), "pub fn stitch_ikv_slice_dense(", "pub fn stitch_ikv_slice_kv256k(");
-        all_touched(f, "mount_swa_slice_into_engine(", 1);
-        all_touched(f, "mount_cs_into_engine(eng)", 1);
-    }
-
-    /// The sparse pool appends and the CS-slot zeroing write the session: each is `touched`, in the function that owns it.
-    #[test]
-    fn sparse_stitch_sites_report_touched() {
-        let one = between(prod(), "pub(crate) fn stitch_ikv_into_kv256k(", "pub fn stitch_ikv_slice_dense(");
-        all_touched(one, ".append_fp16_kv_from_engine_checked(", 1);
-        let slice = between(prod(), "pub fn stitch_ikv_slice_kv256k(", "// ====");
-        all_touched(slice, ".append_fp16_kv_from_engine_checked(", 2);
-        all_touched(slice, ".zero_cs_slots_checked(", 1);
     }
 }

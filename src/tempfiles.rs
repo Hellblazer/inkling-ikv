@@ -37,13 +37,9 @@ fn embedded_pid(name: &str, prefix: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Removes regular files `dir/<prefix><pid>_*.ikv` whose `pid` is not alive according to `alive`.
+/// Removes regular files `dir/<prefix><pid>_*.ikv` whose `pid` is not alive.
 /// Returns `(files removed, bytes freed)`. Other names, directories and symlinks are left alone.
-pub(crate) fn sweep_stale_with(
-    dir: &Path,
-    prefix: &str,
-    alive: &dyn Fn(u32) -> bool,
-) -> (usize, u64) {
+fn sweep_stale(dir: &Path, prefix: &str) -> (usize, u64) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return (0, 0);
     };
@@ -53,7 +49,7 @@ pub(crate) fn sweep_stale_with(
         let Some(name) = name.to_str() else { continue };
         let Some(pid) = embedded_pid(name, prefix) else { continue };
         let Ok(md) = std::fs::symlink_metadata(ent.path()) else { continue };
-        if !md.file_type().is_file() || alive(pid) {
+        if !md.file_type().is_file() || pid_alive(pid) {
             continue;
         }
         if std::fs::remove_file(ent.path()).is_ok() {
@@ -66,7 +62,7 @@ pub(crate) fn sweep_stale_with(
 
 /// Sweeps `/tmp` for stale files of one command's pattern and says so on stderr.
 pub(crate) fn sweep_stale_tmp(prefix: &str) {
-    let (n, bytes) = sweep_stale_with(Path::new("/tmp"), prefix, &pid_alive);
+    let (n, bytes) = sweep_stale(Path::new("/tmp"), prefix);
     if n > 0 {
         eprintln!(
             "[tmp-sweep] removed {n} stale /tmp/{prefix}*.ikv file(s) ({:.2} GiB) left by dead processes",
@@ -136,7 +132,7 @@ mod tests {
         let dir_named_like = d.join(format!("inkling_ikv_test_{DEAD_PID}_dir.ikv"));
         std::fs::create_dir(&dir_named_like).unwrap();
 
-        let (n, bytes) = sweep_stale_with(&d, CHECK_PREFIX, &pid_alive);
+        let (n, bytes) = sweep_stale(&d, CHECK_PREFIX);
 
         assert_eq!((n, bytes), (2, 150));
         assert!(!dead.exists() && !dead2.exists());
@@ -155,7 +151,7 @@ mod tests {
         std::fs::write(&target, b"x").unwrap();
         let link = d.join(format!("inkling_ikv_test_{DEAD_PID}_l.ikv"));
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(sweep_stale_with(&d, CHECK_PREFIX, &pid_alive), (0, 0));
+        assert_eq!(sweep_stale(&d, CHECK_PREFIX), (0, 0));
         assert!(std::fs::symlink_metadata(&link).is_ok() && target.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -163,7 +159,7 @@ mod tests {
     #[test]
     fn sweep_of_missing_dir_is_a_no_op() {
         let d = std::env::temp_dir().join(format!("inkling_sweep_unit_{}_absent", std::process::id()));
-        assert_eq!(sweep_stale_with(&d, CHECK_PREFIX, &pid_alive), (0, 0));
+        assert_eq!(sweep_stale(&d, CHECK_PREFIX), (0, 0));
     }
 
     #[test]
@@ -173,7 +169,7 @@ mod tests {
         let chk = d.join(format!("inkling_ikv_test_{DEAD_PID}_x.ikv"));
         std::fs::write(&tb, b"x").unwrap();
         std::fs::write(&chk, b"x").unwrap();
-        assert_eq!(sweep_stale_with(&d, TASK_BENCH_PREFIX, &pid_alive).0, 1);
+        assert_eq!(sweep_stale(&d, TASK_BENCH_PREFIX).0, 1);
         assert!(!tb.exists() && chk.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
