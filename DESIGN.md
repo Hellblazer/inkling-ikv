@@ -1,13 +1,13 @@
 # Shadow `.ikv` Preprocessor & Opaque Harness Serving System
 
-**Target:** Local Apple Silicon coding/agentic inference (`inkling-engine`, Inkling 2 Mini `inkling2_loop`)  
+**Target:** Local Apple Silicon coding/agentic inference (`phlegethon`, Inkling 2 Mini `inkling2_loop`)  
 **Goal:** Harvest agentic downtime (compiles, test runs, tool waits, user think time) to pre-pack dirty workspace files into `.ikv` KV cartridges and **opaquely** mount them behind standard LLM APIs—turning multi-second file reads into sub-50 ms KV mounts with zero duplicate model RAM and zero stale-context risk.
 
 ---
 
 ## 0. Grounded Performance Baseline (Apple M5 Pro, 48 GiB Unified RAM)
 
-Every budget and latency claim in this design is anchored to measured `inkling-engine` benchmarks on **Apple M5 Pro 48 GiB** (`~290 GB/s` unified DRAM, `~7.5–9 GB/s` `F_NOCACHE` NVMe) running **Inkling 2 Mini** (`inkling2_loop`: 26.4B total / 3.4B active MoE, `16.3 GiB` `Q4_K_M`, **Zero RoPE**, 24 physical → 48 looped layer executions: **40 SWA-1024 + 8 Full-attention slots**, 48 width-4 causal conv states):
+Every budget and latency claim in this design is anchored to measured `phlegethon` benchmarks on **Apple M5 Pro 48 GiB** (`~290 GB/s` unified DRAM, `~7.5–9 GB/s` `F_NOCACHE` NVMe) running **Inkling 2 Mini** (`inkling2_loop`: 26.4B total / 3.4B active MoE, `16.3 GiB` `Q4_K_M`, **Zero RoPE**, 24 physical → 48 looped layer executions: **40 SWA-1024 + 8 Full-attention slots**, 48 width-4 causal conv states):
 
 | Subsystem / Probe | Measured Metric | System Implication |
 |---|---:|---|
@@ -38,7 +38,7 @@ Every budget and latency claim in this design is anchored to measured `inkling-e
 
 ## 1. Architecture Overview ("Shadow KV-LSP")
 
-The system behaves like a **Language Server (LSP) for KV state**, hosted **inside the same process** as the local `inkling` inference server so foreground turns, background packing, and multi-agent reads share **one `16.3 GiB` mmapped model** and one `MemGuard` allocator.
+The system behaves like a **Language Server (LSP) for KV state**, hosted **inside the same process** as the local `phlegethon` inference server so foreground turns, background packing, and multi-agent reads share **one `16.3 GiB` mmapped model** and one `MemGuard` allocator.
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,7 @@ flowchart LR
         FS["Workspace Files (git repo)"]
     end
 
-    subgraph Server["Single inkling serve-ikv Process (1x 16.3 GiB Weights)"]
+    subgraph Server["Single phlegethon serve-ikv Process (1x 16.3 GiB Weights)"]
         subgraph Serving["3. Opaque Serving Layer"]
             PX["OpenAI /v1/chat/completions Proxy"]
             RM["Tier A Rabin Matcher + Normalizer (sub-1 ms)"]
@@ -269,18 +269,18 @@ Inkling supports Option B LoRA adapters (`persona.rs`: linear + 128-expert MoE +
 
 ## 4. Minimal Implementation Roadmap
 
-Evolves cleanly inside `inkling-engine` with zero heavy external dependencies (preserving `Cargo.toml`'s lean `objc2`/`libc` footprint):
+Evolves cleanly inside `phlegethon` with zero heavy external dependencies (preserving `Cargo.toml`'s lean `objc2`/`libc` footprint):
 
 ### Phase 1 — Offline `.ikv` Cartridge CLI (`src/ikv.rs`, ~700 LOC)
 - **Build on:** `src/kv256k.rs` (`WHT-K3V2`, `WHT-2bit` sketches, `F_NOCACHE`, `MemGuard`) + `src/engine.rs` prefill.
 - **Deliverables:**
   - Binary `IKV1` format (4 KiB aligned header, line→`KV_BLK` map, Gear anchors, `WHT-K3V2` Full pages, `WHT-2bit` sketches, `<= 1024`-tok `WHT-K2V2` SWA tail, `1.83 MiB` conv seam, optional 4K-tok chunk checkpoints).
-  - CLI commands: `inkling ikv pack <path> -o <out.ikv>`, `inkling ikv inspect <file.ikv>`, `inkling ikv run --mount a.ikv,b.ikv -p "..."`.
+  - CLI commands: `phlegethon ikv pack <path> -o <out.ikv>`, `phlegethon ikv inspect <file.ikv>`, `phlegethon ikv run --mount a.ikv,b.ikv -p "..."`.
 - **Gate:** Multi-file 4K–64K mount `mean KL <= 0.035` vs exact FP16; `< 55 ms` 4K mount+seam TTFT; zero page-cache growth via `proc_rusage_summary()`.
 
 ### Phase 2 — Shadow Daemon & Opaque OpenAI Proxy (`src/shadow.rs`, `src/openai_proxy.rs`, ~1,200 LOC)
 - **Deliverables:**
-  - `inkling serve-ikv --workspace <dir> --port 8765 --shadow-disk-gb 20 --max-mem 10`.
+  - `phlegethon serve-ikv --workspace <dir> --port 8765 --shadow-disk-gb 20 --max-mem 10`.
   - macOS `FSEvents` watcher (direct CoreServices FFI), `500 ms` debounce, `.git/index.lock` guard, `256`-tok cooperatively preemptible packer (`FOREGROUND_PENDING` yield `<= 130 ms`).
   - OpenAI `/v1/chat/completions` streaming server with Tier A Gear/Rabin matcher (`< 1 ms`), framing auto-detector, Tee-to-Shadow on miss, and Tier B `POST /v1/ikv/idle_hint` + `X-Inkling-Ikv-Hints` / `ikv://blake3/...` handles.
 - **Gate:** Unmodified external coding harness achieves `>= 85%` hit rate on active repo reads, `p99 <= 150 ms` preemption latency under continuous background packing, and **0** stale-KV serves under rapid-edit fuzzing.

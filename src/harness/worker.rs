@@ -18,11 +18,11 @@ use crate::ikv::{
     stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, OnGpuFailure, PackOutcome, SliceStitchStats,
     StitchErr,
 };
-use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::metal::{CmdBufWait, CmdLog};
-use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
-use inkling::sampler::Sampler;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use phlegethon::metal::{CmdBufWait, CmdLog};
+use phlegethon::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+use phlegethon::sampler::Sampler;
+use phlegethon::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -243,7 +243,7 @@ impl WorkerHandle {
         let cancel_flag = Arc::clone(&cancel_gen);
 
         let join = std::thread::Builder::new()
-            .name("inkling-gpu-worker".to_string())
+            .name("lethe-gpu-worker".to_string())
             .spawn(move || {
                 run_worker_thread(cfg, shadow, cmd_rx, evt_tx, fg_flag, cancel_flag);
             })
@@ -2899,7 +2899,7 @@ mod gpu_failure_tests {
     }
 }
 
-/// Failure-injection tests against a real engine: `inkling::metal::inject` makes the n-th checked command-buffer wait report a
+/// Failure-injection tests against a real engine: `phlegethon::metal::inject` makes the n-th checked command-buffer wait report a
 /// failure, which reaches every pool call and dense step the worker waits with. All are `#[ignore]`d: they load the GGUF
 /// (`INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf>`), the injector is process-global and one engine fits in memory, so
 /// run them one at a time:
@@ -2908,7 +2908,7 @@ mod gpu_failure_tests {
 #[cfg(test)]
 mod engine_failure_tests {
     use super::*;
-    use inkling::metal::inject;
+    use phlegethon::metal::inject;
 
     static LOCK: Mutex<()> = Mutex::new(());
 
@@ -3113,7 +3113,7 @@ mod engine_failure_tests {
 
     impl Wk {
         fn start(sparse: bool, tag: &str) -> Wk {
-            let dir = std::env::temp_dir().join(format!("inkling_wk_unit_{}_{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("lethe_wk_unit_{}_{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let shadow_dir = dir.join(".shadow-ikv");
             std::fs::create_dir_all(&shadow_dir).unwrap();
@@ -3302,7 +3302,7 @@ mod engine_failure_tests {
 #[allow(clippy::disallowed_methods)] // model-backed checks run once from the command line: an abort is the right failure
 mod gpu_verify_tests {
     use super::*;
-    use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+    use phlegethon::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 
     fn softcap(x: f32, cap: f32) -> f32 {
         if cap > 0.0 {
@@ -3442,7 +3442,7 @@ mod gpu_verify_tests {
         let eval_steps = 16usize;
         let pt = 64usize;
         let top_k_a = 8usize;
-        let nfar_a = (n_prefix + 1 - inkling::engine::EXT) / pt;
+        let nfar_a = (n_prefix + 1 - phlegethon::engine::EXT) / pt;
         println!(
             "  Prefix = {n_prefix} tok ({} pages, nfar={nfar_a}, top_k={top_k_a}) | Append chunk = {n_append} tok | Eval = {eval_steps} steps",
             n_prefix / pt
@@ -3650,11 +3650,10 @@ mod gpu_verify_tests {
         assert_eq!(pt_fix, 64, "Fix #1: 128K context must use page_toks=64");
         assert_eq!(top_k_fix, 128, "Fix #1: pt=64 auto top_k must be 128");
 
-        let sys_prompt = crate::harness::tools::build_system_prompt("inkling-ikv");
+        let sys_prompt = crate::harness::tools::build_system_prompt("lethe");
         let sys_text = build_initial_system_text(&sys_prompt, 0.0, false);
         let sys_toks = tk.encode(&sys_text, true);
 
-        let shadow_dir = PathBuf::from("/Users/eris/Documents/Programming/temp/sparse/.shadow-ikv");
         let files_spec: [(&str, &str); 4] = [
             ("src/harness.rs", "9ebf5dedfe8ca970.ikv"),
             ("src/harness/tools.rs", "4f737f6c046555c1.ikv"),
@@ -3664,16 +3663,13 @@ mod gpu_verify_tests {
         let mut temp_packed: Vec<PathBuf> = Vec::new();
         let mut mount_paths: Vec<(&str, PathBuf)> = Vec::new();
         for &(rel_path, ikv_name) in &files_spec {
-            let cand_path = shadow_dir.join(ikv_name);
-            let p = if cand_path.exists() {
-                cand_path
-            } else {
+            let p = {
                 let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
                 let text = std::fs::read_to_string(&src_path).expect("read fallback src");
                 let doc = crate::ikv::format_file_document(rel_path, &text);
                 let ftoks = tk.encode(&doc, false);
                 let h = crate::ikv::fnv1a_bytes(text.as_bytes());
-                let out_p = std::env::temp_dir().join(format!("inkling_verify_{ikv_name}"));
+                let out_p = std::env::temp_dir().join(format!("lethe_verify_{ikv_name}"));
                 crate::ikv::pack_tokens_to_ikv(
                     &eng,
                     &tk,
@@ -3848,7 +3844,7 @@ mod gpu_verify_tests {
                 sess_b.pinned_pages.len()
             );
             assert!(
-                sess_b.pos + 1 - files_end_pos > inkling::engine::EXT,
+                sess_b.pos + 1 - files_end_pos > phlegethon::engine::EXT,
                 "All 4 files must be pushed completely beyond the 1,024-token local window"
             );
 
@@ -3946,7 +3942,7 @@ mod gpu_verify_tests {
         let file_toks = tk.encode(&doc, false);
 
         let tmp_ikv = std::env::temp_dir().join(format!(
-            "inkling_verify_range_slice_{}.ikv",
+            "lethe_verify_range_slice_{}.ikv",
             std::process::id()
         ));
         let tmp_ikv_str = tmp_ikv.to_string_lossy().to_string();

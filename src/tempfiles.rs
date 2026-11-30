@@ -8,10 +8,10 @@
 
 use std::path::Path;
 
-/// Prefix of the files `check` creates (`/tmp/inkling_ikv_test_<pid>_<tag>.ikv`).
-pub(crate) const CHECK_PREFIX: &str = "inkling_ikv_test_";
-/// Prefix of the files `task-bench` creates (`/tmp/inkling_tb_<pid>_<tag>.ikv`).
-pub(crate) const TASK_BENCH_PREFIX: &str = "inkling_tb_";
+/// Prefix of the files `check` creates (`/tmp/lethe_test_<pid>_<tag>.ikv`).
+pub(crate) const CHECK_PREFIX: &str = "lethe_test_";
+/// Prefix of the files `task-bench` creates (`/tmp/lethe_tb_<pid>_<tag>.ikv`).
+pub(crate) const TASK_BENCH_PREFIX: &str = "lethe_tb_";
 
 /// True when a process with this pid exists. `EPERM` means it exists but is not ours.
 pub(crate) fn pid_alive(pid: u32) -> bool {
@@ -79,7 +79,7 @@ mod tests {
     const DEAD_PID: u32 = 2_000_000_000;
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("inkling_sweep_unit_{}_{tag}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("lethe_sweep_unit_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -98,25 +98,25 @@ mod tests {
 
     #[test]
     fn embedded_pid_parses_only_the_exact_shape() {
-        assert_eq!(embedded_pid("inkling_ikv_test_123_rt1_fp16.ikv", CHECK_PREFIX), Some(123));
-        assert_eq!(embedded_pid("inkling_ikv_test_123_a_b_f0.ikv", CHECK_PREFIX), Some(123));
-        assert_eq!(embedded_pid("inkling_ikv_test_abc_x.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test__x.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test_123.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test_123_x.txt", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_tb_123_x.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123_rt1_fp16.ikv", CHECK_PREFIX), Some(123));
+        assert_eq!(embedded_pid("lethe_test_123_a_b_f0.ikv", CHECK_PREFIX), Some(123));
+        assert_eq!(embedded_pid("lethe_test_abc_x.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test__x.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123_x.txt", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_tb_123_x.ikv", CHECK_PREFIX), None);
     }
 
     #[test]
     fn sweep_removes_dead_pid_files_and_keeps_live_and_other_patterns() {
         let d = scratch_dir("mix");
         let me = std::process::id();
-        let dead = d.join(format!("inkling_ikv_test_{DEAD_PID}_rt1_fp16.ikv"));
-        let dead2 = d.join(format!("inkling_ikv_test_{DEAD_PID}_x_f2.ikv"));
-        let live = d.join(format!("inkling_ikv_test_{me}_rt1_fp16.ikv"));
-        let other_pattern = d.join(format!("inkling_tb_{DEAD_PID}_x.ikv"));
-        let other_ext = d.join(format!("inkling_ikv_test_{DEAD_PID}_x.txt"));
-        let no_pid = d.join("inkling_ikv_test_notapid_x.ikv");
+        let dead = d.join(format!("lethe_test_{DEAD_PID}_rt1_fp16.ikv"));
+        let dead2 = d.join(format!("lethe_test_{DEAD_PID}_x_f2.ikv"));
+        let live = d.join(format!("lethe_test_{me}_rt1_fp16.ikv"));
+        let other_pattern = d.join(format!("lethe_tb_{DEAD_PID}_x.ikv"));
+        let other_ext = d.join(format!("lethe_test_{DEAD_PID}_x.txt"));
+        let no_pid = d.join("lethe_test_notapid_x.ikv");
         let unrelated = d.join(format!("user_{DEAD_PID}_x.ikv"));
         for (p, n) in [
             (&dead, 100usize),
@@ -129,7 +129,7 @@ mod tests {
         ] {
             std::fs::write(p, vec![0u8; n]).unwrap();
         }
-        let dir_named_like = d.join(format!("inkling_ikv_test_{DEAD_PID}_dir.ikv"));
+        let dir_named_like = d.join(format!("lethe_test_{DEAD_PID}_dir.ikv"));
         std::fs::create_dir(&dir_named_like).unwrap();
 
         let (n, bytes) = sweep_stale(&d, CHECK_PREFIX);
@@ -149,7 +149,7 @@ mod tests {
         let d = scratch_dir("link");
         let target = d.join("target.bin");
         std::fs::write(&target, b"x").unwrap();
-        let link = d.join(format!("inkling_ikv_test_{DEAD_PID}_l.ikv"));
+        let link = d.join(format!("lethe_test_{DEAD_PID}_l.ikv"));
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert_eq!(sweep_stale(&d, CHECK_PREFIX), (0, 0));
         assert!(std::fs::symlink_metadata(&link).is_ok() && target.exists());
@@ -158,15 +158,15 @@ mod tests {
 
     #[test]
     fn sweep_of_missing_dir_is_a_no_op() {
-        let d = std::env::temp_dir().join(format!("inkling_sweep_unit_{}_absent", std::process::id()));
+        let d = std::env::temp_dir().join(format!("lethe_sweep_unit_{}_absent", std::process::id()));
         assert_eq!(sweep_stale(&d, CHECK_PREFIX), (0, 0));
     }
 
     #[test]
     fn task_bench_prefix_is_swept_independently() {
         let d = scratch_dir("tb");
-        let tb = d.join(format!("inkling_tb_{DEAD_PID}_a_k3v2_f0.ikv"));
-        let chk = d.join(format!("inkling_ikv_test_{DEAD_PID}_x.ikv"));
+        let tb = d.join(format!("lethe_tb_{DEAD_PID}_a_k3v2_f0.ikv"));
+        let chk = d.join(format!("lethe_test_{DEAD_PID}_x.ikv"));
         std::fs::write(&tb, b"x").unwrap();
         std::fs::write(&chk, b"x").unwrap();
         assert_eq!(sweep_stale(&d, TASK_BENCH_PREFIX).0, 1);

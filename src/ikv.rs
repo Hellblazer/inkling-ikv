@@ -20,12 +20,12 @@
 //!   the live 1024-token tail window (when `recompute_seam == 0`), and optionally refreshes boundary seams
 //!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
 
-use inkling::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
-use inkling::metal::{fatal, wait_mode, CmdBuf, CmdBufWait};
-use inkling::kv256k::{Kv256kPool, Kv256kSession};
-use inkling::sampler::Sampler;
-use inkling::session::{Renderer, Session};
-use inkling::tokenizer::Tokenizer;
+use phlegethon::engine::{Engine, EXT, HD, NCH, NKV, N_SLOT};
+use phlegethon::metal::{fatal, wait_mode, CmdBuf, CmdBufWait};
+use phlegethon::kv256k::{Kv256kPool, Kv256kSession};
+use phlegethon::sampler::Sampler;
+use phlegethon::session::{Renderer, Session};
+use phlegethon::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -3476,8 +3476,7 @@ impl Drop for TempFileGuard {
 fn load_source_snippet(rel: &str, fallback_tag: &str) -> String {
     let candidates = [
         format!("src/{rel}"),
-        format!("../inkling-engine/src/{rel}"),
-        format!("/Users/eris/Documents/Programming/Projects/inkling-engine/src/{rel}"),
+        format!("../phlegethon/src/{rel}"),
     ];
     for c in &candidates {
         if let Ok(s) = std::fs::read_to_string(c) {
@@ -3657,7 +3656,7 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
         false,
     );
     let rt_d = d.min(16);
-    let rt_path = tmp.track(format!("/tmp/inkling_ikv_test_{pid}_rt1_fp16.ikv"));
+    let rt_path = tmp.track(format!("/tmp/lethe_test_{pid}_rt1_fp16.ikv"));
     let rt_pack = match pack_tokens_to_ikv(
         eng,
         tk,
@@ -3838,7 +3837,7 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
         let mut tot_disk = 0u64;
         let mut tot_raw = 0u64;
         for (i, (name, doc, toks)) in files_meta.iter().enumerate() {
-            let p = tmp.track(format!("/tmp/inkling_ikv_test_{pid}_{tag}_f{i}.ikv"));
+            let p = tmp.track(format!("/tmp/lethe_test_{pid}_{tag}_f{i}.ikv"));
             let m = pack_tokens_to_ikv(
                 eng,
                 tk,
@@ -4076,7 +4075,7 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
 
     eng.release_batch();
     eng.tail.set(prev_tail);
-    println!("\n[ikv-check] All temporary /tmp/inkling_ikv_test_*.ikv files cleaned up.");
+    println!("\n[ikv-check] All temporary /tmp/lethe_test_*.ikv files cleaned up.");
 }
 
 // =============================================================================
@@ -4373,7 +4372,7 @@ mod tests {
         for &kv_fmt in &[KV_FMT_FP16, KV_FMT_WHT_KV4, KV_FMT_WHT_K3V2] {
             let p_str = tmp_guard.track(
                 std::env::temp_dir()
-                    .join(format!("inkling_subrange_test_{pid}_fmt{kv_fmt}.ikv"))
+                    .join(format!("lethe_subrange_test_{pid}_fmt{kv_fmt}.ikv"))
                     .to_string_lossy()
                     .to_string(),
             );

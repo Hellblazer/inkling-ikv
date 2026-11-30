@@ -1,5 +1,5 @@
 //! Zero-dependency split-pane ANSI TUI (`libc::termios` + `TIOCGWINSZ` + `libc::poll`) and
-//! `--plain` line-based REPL fallback for the `inkling-ikv` coding-agent harness.
+//! `--plain` line-based REPL fallback for the `lethe` coding-agent harness.
 //!
 //! Highlights:
 //! - RAII `TerminalGuard` + global panic hook restoring terminal raw mode & alternate screen even
@@ -360,7 +360,7 @@ impl TranscriptRecorder {
         };
         let _ = writeln!(
             file,
-            "# inkling-ikv Session Transcript\n\n\
+            "# lethe Session Transcript\n\n\
              - **Workspace**: `{workdir_name}`\n\
              - **Model**: `{model_short}`\n\
              - **KV Backend**: `{kv_mode_label}` (ctx `{max_ctx}`)\n\
@@ -2214,7 +2214,7 @@ fn render_frame(app: &mut AgentApp) {
         format!("[{base_badge}]")
     };
     let header1_plain = format!(
-        " inkling-ikv │ {} │ {} │ {} │ {} │ {}",
+        " lethe │ {} │ {} │ {} │ {} │ {}",
         app.workdir_name,
         app.model_short,
         app.kv_mode_label,
@@ -2734,7 +2734,7 @@ pub fn run_plain_loop(
 
     while !app.should_quit {
         app.drain_worker_events();
-        print!("\ninkling> ");
+        print!("\nlethe> ");
         let _ = io::stdout().flush();
 
         let mut line = String::new();
@@ -2791,7 +2791,7 @@ mod tests {
     }
 
     fn temp_app(tag: &str) -> (AgentApp, mpsc::Sender<WorkerEvent>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("inkling_tui_unit_{}_{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lethe_tui_unit_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shadow_dir = dir.join(".shadow-ikv");
         std::fs::create_dir_all(&shadow_dir).expect("create workdir");

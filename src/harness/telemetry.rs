@@ -1,4 +1,4 @@
-//! Real-time Dual Token Telemetry for the `inkling-ikv` TUI harness.
+//! Real-time Dual Token Telemetry for the `lethe` TUI harness.
 //!
 //! Tracks and compares:
 //! 1. **Naive / Logical tokens (`naive_tok`)**: total BPE tokens represented by system prompt +
@@ -13,7 +13,7 @@
 //!      `min(T, 1024) + min(T.saturating_sub(1024), 64 * 128) + T.saturating_sub(1024).div_ceil(128)`
 //!    - RAM footprint comparison: `~5.5 KiB/tok` `.ikv` (WHT-K3V2) vs `32 KiB/tok` raw FP16 FullKV.
 
-use inkling::engine::EXT;
+use phlegethon::engine::EXT;
 
 pub const N_SWA_LAYERS: usize = 40;
 pub const N_GLOBAL_LAYERS: usize = 8;

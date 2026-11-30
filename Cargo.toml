@@ -1,18 +1,18 @@
 [package]
-name = "inkling-ikv"
+name = "lethe"
 version = "0.1.0"
 edition = "2021"
 description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-inkling = { path = "../inkling-engine" }
+phlegethon = { path = "../phlegethon" }
 libc = "0.2"
 objc2-metal = "0.3"
 
 [dev-dependencies]
-# failure injection for the model-backed tests (`inkling::metal::inject`); not built into the binary
-inkling = { path = "../inkling-engine", features = ["test-inject"] }
+# failure injection for the model-backed tests (`phlegethon::metal::inject`); not built into the binary
+phlegethon = { path = "../phlegethon", features = ["test-inject"] }
 
 [lints.clippy]
 # clippy.toml lists the calls; a use outside the command-line batch code is an error, not a warning
