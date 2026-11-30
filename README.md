@@ -6,7 +6,7 @@ Source files or document archives are compiled once, offline or while the GPU is
 
 ## Origin
 
-This is a fork of [`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv) by Eris, which this repository was named after until it was renamed. The design, the `.ikv` format, the harness and the benchmarks are upstream's work; the full write-up is at [eriskii.net/research/inkling-ikv](https://eriskii.net/research/inkling-ikv). The license is unchanged, GPL-3.0-or-later. Upstream is a git remote of this fork and is merged by hand; changes made here are not sent back to it.
+This is a fork of [`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv) by Eris. The design, the `.ikv` format, the harness and the benchmarks are upstream's work; the full write-up is at [eriskii.net/research/inkling-ikv](https://eriskii.net/research/inkling-ikv). The license is unchanged, GPL-3.0-or-later. To follow upstream, add it as a remote (`git remote add upstream https://github.com/Eriskii/inkling-ikv`) and merge by hand; changes made here are not sent back to it.
 
 What this fork adds:
 
@@ -15,7 +15,7 @@ What this fork adds:
 - Type and lint guards in place of source-text pins: `clippy.toml` bans the aborting calls and `tests/no_raw_msg_send.rs` keeps `msg_send!` out of `src/`.
 - `check` and `task-bench` remove the `/tmp` cartridge files that a crashed earlier run left behind, and `task-bench --json` is kept current after every task.
 
-The package, library name and binary are `lethe`. Model names, the `.ikv` extension and the `INKLING_*` environment variables keep their names, since they name the model and the format.
+The package and binary are `lethe`. Model names, the `.ikv` extension and the `INKLING_*` environment variables keep their names, since they name the model and the format.
 
 ## Build
 
@@ -26,7 +26,7 @@ git clone https://github.com/Hellblazer/phlegethon ../phlegethon
 cargo +1.95.0 build --release --locked
 ```
 
-Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), does not build this crate: the TUI worker and the stitch helpers call waits that return a `Result` (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`), and the dev-dependency turns on the `test-inject` feature. Both come from the `phlegethon` fork. The oldest usable engine is `phlegethon` `main` from the rename onward; anything before it still names the crate `inkling`.
+Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), does not build this crate: the TUI worker and the stitch helpers call waits that return a `Result` (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`), and the dev-dependency turns on the `test-inject` feature. Both come from the `phlegethon` fork. lethe needs `phlegethon` `main` at or after the commit that renamed the crate to `phlegethon`.
 
 ## Usage
 
@@ -49,17 +49,17 @@ Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), do
 
 The model defaults to LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`; `-m` takes another path. `lethe --help` lists every command.
 
-Which mode to use, as upstream recommends it (the figures behind each are in the last section):
+Which mode to use, as upstream recommends it for a 48 GB M5 Pro (the measurements behind it are in the last section; they have not been repeated here):
 
 | Goal | Command |
 |---|---|
 | Coding agent on a repository | `tui --dir <repo> --sparse -c 262144 --pool-bits 4 --kv-bits 4 --effort 0.1` |
 | Read-only document search | `tui --dir <docs> --sparse -c 262016 --pool-bits 4 --kv-bits 4 --notools` |
 | Smaller cartridges on disk | the same, with `--kv-bits 3` and `--pool-bits 4` kept |
-| Short cold session (under about 70K tokens), no cartridges | `tui --dense -c 128000 --no-ikv` |
+| Short cold session, no cartridges (upstream measured dense ahead below about 70K tokens) | `tui --dense -c 128000 --no-ikv` |
 | One-shot question over cartridges | `pack`, then `read --ikv a.ikv,b.ikv -p "..."` |
 
-Keep `--pool-bits 4` whenever cartridges are mounted: `--pool-bits 3` quantizes the 2-bit values a second time and the slice KL is `16.3x` worse. Keep `--temp 1.0`, the model's default, for agent loops; greedy decoding tended to loop on overlapping slices. Keep `--seam 0`, because cartridges strip an 8-token BOS sink prefix offline.
+Upstream's advice: keep `--pool-bits 4` whenever cartridges are mounted (`--pool-bits 3` quantizes the 2-bit values a second time; upstream measured the slice KL `16.3x` worse), keep `--temp 1.0`, the model's default, for agent loops (upstream saw greedy decoding loop on overlapping slices), and keep `--seam 0`, because cartridges strip an 8-token BOS sink prefix offline.
 
 ### Storage codecs (`--kv-bits`)
 
@@ -116,7 +116,7 @@ INKLING_GGUF=<path>/Inkling-2-Mini-Q4_K_M.gguf cargo +1.95.0 test --release --lo
 
 ## Upstream's measurements
 
-These are upstream's, taken on an Apple M5 Pro with 48 GB. They have not been repeated here, and the recorded runs are in `benchmarks/`. `DESIGN.md` and `RESEARCH_NOTES.md` are upstream's too, with the repository and binary names updated.
+These are upstream's, taken on an Apple M5 Pro with 48 GB. They have not been repeated here. `benchmarks/` holds the recorded runs, kept as they were, old names included. `DESIGN.md` and `RESEARCH_NOTES.md` are upstream's too, with the repository and binary names updated.
 
 - Multi-file Rust coding (`matrix_v2`): `M3` finished fastest overall (`366.4 s`, against `467.7 s` for the sparse control and `402.3 s` for the dense control; a three-file read was `54x` faster). `M9` (`WHT-KV4` end to end) had the lowest time to first token (`24.9 s`) and a clean `6.0/6` patch.
 - Multi-file `--notools` document search over a 47-file archive: `M9` read 20 files (`118.1K` tokens) in `9.35 s` of total wait, `25.5x` faster per byte than the sparse control and `12.5x` faster than the dense control, with factual accuracy `89/100`. `M3` finished in `143.7 s` at `78/100`.

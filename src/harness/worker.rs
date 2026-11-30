@@ -3654,7 +3654,6 @@ mod gpu_verify_tests {
         let sys_text = build_initial_system_text(&sys_prompt, 0.0, false);
         let sys_toks = tk.encode(&sys_text, true);
 
-        let shadow_dir = PathBuf::from("/Users/eris/Documents/Programming/temp/sparse/.shadow-ikv");
         let files_spec: [(&str, &str); 4] = [
             ("src/harness.rs", "9ebf5dedfe8ca970.ikv"),
             ("src/harness/tools.rs", "4f737f6c046555c1.ikv"),
@@ -3664,10 +3663,7 @@ mod gpu_verify_tests {
         let mut temp_packed: Vec<PathBuf> = Vec::new();
         let mut mount_paths: Vec<(&str, PathBuf)> = Vec::new();
         for &(rel_path, ikv_name) in &files_spec {
-            let cand_path = shadow_dir.join(ikv_name);
-            let p = if cand_path.exists() {
-                cand_path
-            } else {
+            let p = {
                 let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
                 let text = std::fs::read_to_string(&src_path).expect("read fallback src");
                 let doc = crate::ikv::format_file_document(rel_path, &text);

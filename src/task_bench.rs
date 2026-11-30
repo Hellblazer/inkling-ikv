@@ -282,7 +282,6 @@ fn read_real_engine_source(rel: &str) -> Result<String, String> {
     let candidates = [
         format!("../phlegethon/src/{rel}"),
         format!("phlegethon/src/{rel}"),
-        format!("/Users/eris/Documents/Programming/Projects/phlegethon/src/{rel}"),
     ];
     for c in &candidates {
         if Path::new(c).is_file() {

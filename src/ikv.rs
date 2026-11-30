@@ -3477,7 +3477,6 @@ fn load_source_snippet(rel: &str, fallback_tag: &str) -> String {
     let candidates = [
         format!("src/{rel}"),
         format!("../phlegethon/src/{rel}"),
-        format!("/Users/eris/Documents/Programming/Projects/phlegethon/src/{rel}"),
     ];
     for c in &candidates {
         if let Ok(s) = std::fs::read_to_string(c) {
