@@ -1631,14 +1631,22 @@ impl<'a> ResultSink<'a> {
     }
 
     /// Final write: `"complete": true`, the only write to a target that cannot be replaced. Returns the write error for the
-    /// caller to report.
+    /// caller to report; the document itself goes to stderr first, so a report that took hours is not lost with it.
     fn finish(&mut self, total_wall_s: f64) -> Result<(), String> {
+        self.finish_to(&mut std::io::stderr(), total_wall_s)
+    }
+
+    fn finish_to(&mut self, unwritten: &mut dyn std::io::Write, total_wall_s: f64) -> Result<(), String> {
         let j = render_json_report(self.opts, &self.suites, &self.reports, &[], true, total_wall_s);
-        if self.incremental {
+        let r = if self.incremental {
             write_json_atomic(&self.opts.json_out, &j)
         } else {
-            std::fs::write(&self.opts.json_out, j).map_err(|e| format!("write JSON {}: {e}", self.opts.json_out))
+            std::fs::write(&self.opts.json_out, &j).map_err(|e| format!("write JSON {}: {e}", self.opts.json_out))
+        };
+        if r.is_err() {
+            let _ = writeln!(unwritten, "[task-bench] the report could not be written to {}; it follows:\n{j}", self.opts.json_out);
         }
+        r
     }
 
     /// Rewrites the JSON as incomplete, when the target allows it. A failure is reported once; `finish` reports its own.
@@ -2293,6 +2301,69 @@ mod tests {
         let err = write_json_atomic(path.to_str().unwrap(), "new").unwrap_err();
         assert!(err.contains("replace JSON"), "{err}");
         assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A sink over a file that already exists (a regular file) rewrites it after each run, not just at the end.
+    #[test]
+    fn json_sink_over_an_existing_regular_file_rewrites_it_incrementally() {
+        let d = scratch_dir("sinkexisting");
+        let path = d.join("res.json");
+        std::fs::write(&path, "PREVIOUS COMPLETE RUN").unwrap();
+        let opts = TaskBenchOpts { json_out: path.to_str().unwrap().to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        assert!(sink.incremental);
+        sink.record_run("S1", "fp16", "A01", &test_run(true, "first"));
+        let mid = std::fs::read_to_string(&path).unwrap();
+        assert!(mid.contains("\"complete\": false") && mid.contains("\"answer\": \"first\""), "{mid}");
+        assert!(leftover_tmps(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// When the final write fails, the document goes to the `unwritten` stream and the error comes back.
+    #[test]
+    fn json_finish_failure_prints_the_document() {
+        let d = scratch_dir("finishfail");
+        let path = d.join("no-such-dir").join("res.json");
+        let opts = TaskBenchOpts { json_out: path.to_str().unwrap().to_string(), ..TaskBenchOpts::default() };
+        let mut sink = ResultSink::new(&opts, Instant::now());
+        sink.finish_suite(test_suite("S1"), vec![test_report("A01", "S1")]);
+        let mut out = Vec::new();
+        let err = sink.finish_to(&mut out, 3.0).unwrap_err();
+        assert!(err.contains("write JSON"), "{err}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("could not be written") && out.contains("\"complete\": true") && out.contains("\"id\": \"A01\""), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A temp write that fails part-way (the file size limit stands in for ENOSPC) leaves no partial temp file and leaves the
+    /// existing target as it was. The limit is process-wide, so the check runs in a child process of this test binary.
+    #[test]
+    fn json_atomic_write_removes_a_partial_temp_file() {
+        const DIR_VAR: &str = "INKLING_TBJSON_FSIZE_DIR";
+        if let Ok(dir) = std::env::var(DIR_VAR) {
+            let path = format!("{dir}/out.json");
+            std::fs::write(&path, "old").unwrap();
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let lim = libc::rlimit { rlim_cur: 16, rlim_max: 16 };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+            }
+            let err = write_json_atomic(&path, &"x".repeat(4096)).unwrap_err();
+            assert!(err.contains("write JSON"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            return;
+        }
+        let d = scratch_dir("fsize");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "task_bench::tests::json_atomic_write_removes_a_partial_temp_file", "--test-threads=1"])
+            .env(DIR_VAR, &d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "child failed:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the child did not run the test");
+        assert!(leftover_tmps(&d).is_empty(), "a partial temp file stayed behind: {:?}", leftover_tmps(&d));
+        assert_eq!(std::fs::read_to_string(d.join("out.json")).unwrap(), "old");
         let _ = std::fs::remove_dir_all(&d);
     }
 

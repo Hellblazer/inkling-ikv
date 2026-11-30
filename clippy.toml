@@ -17,3 +17,5 @@ disallowed-methods = [
     { path = "inkling::kv256k::Kv256kPool::append_fp16_kv_from_engine", reason = "aborts on a GPU failure; use append_fp16_kv_from_engine_checked" },
     { path = "inkling::kv256k::Kv256kPool::zero_cs_slots", reason = "aborts on a GPU failure; use zero_cs_slots_checked" },
 ]
+# `disallowed_methods` is `deny` in Cargo.toml. It sees method calls, not macros: `msg_send![cb, waitUntilCompleted]` would
+# bypass it, so tests/no_raw_msg_send.rs keeps `msg_send` out of src/.

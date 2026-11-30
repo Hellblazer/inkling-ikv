@@ -2619,9 +2619,7 @@ pub(crate) fn stitch_mounted_ikvs(
             let seam_toks = cart.read_tokens_prefix(s_n).map_err(|e| StitchErr::flagged(e, touched))?;
             if let Err(e) = prefill_chunks_checked(eng, &seam_toks, g_cur, false) {
                 eng.tail.set(prev_tail);
-                return Err(StitchErr::touched(format!(
-                    "seam recompute stopped: {e}. The context is no longer reliable; run /clear."
-                )));
+                return Err(StitchErr::touched(format!("seam recompute stopped: {e}")));
             }
             touched = true;
             seam_ms += t_s.elapsed().as_secs_f64() * 1e3;
@@ -3381,8 +3379,9 @@ pub fn run_kv_read(
     let st = match stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam) {
         Ok(s) => s,
         Err(e) => {
+            // A failed stitch (a seam GPU failure included) must not look like a finished read: exit non-zero.
             eprintln!("[ikv] stitch failed: {e}");
-            return;
+            std::process::exit(1);
         }
     };
 

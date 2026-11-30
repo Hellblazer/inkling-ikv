@@ -637,11 +637,43 @@ struct PackFailureGate {
     last_class: Option<String>,
 }
 
-/// The part of an error text before the first `:`, `(` or digit: what went wrong, without the numbers, sizes and paths that
-/// differ from one file to the next ("Metal command buffer failed (status=...)" and "document (9 tok + ...)" are two classes).
+/// The kind of an error, for deduplication: the text after the last `": "` (an I/O error is "<what it was doing> <path>:
+/// <cause>"), with each path-like word replaced by `<path>` and each number by `#`, except the number after `code` (a Metal
+/// error code names the cause). Two files that fail the same way ("No space left on device (os error #)", "document (# tok
+/// + # prefix) exceeds ...") share a class; two Metal causes ("... Insufficient Memory ... code 8", "... Invalid Resource
+/// ... code 9") do not.
 fn error_class(err: &str) -> String {
-    let end = err.find(|c: char| c == ':' || c == '(' || c.is_ascii_digit()).unwrap_or(err.len());
-    err[..end].trim().to_string()
+    let err = err.rsplit_once(": ").map_or(err, |(_, kind)| kind);
+    let mut prev = "";
+    let mut words: Vec<String> = Vec::new();
+    for w in err.split_whitespace() {
+        let word = if w.contains('/') || w.contains(".ikv") {
+            "<path>".to_string()
+        } else if prev == "code" {
+            w.to_string()
+        } else {
+            let mut m = String::with_capacity(w.len());
+            let mut in_digits = false;
+            for c in w.chars() {
+                if c.is_ascii_digit() {
+                    if !in_digits {
+                        m.push('#');
+                    }
+                    in_digits = true;
+                } else {
+                    in_digits = false;
+                    m.push(c);
+                }
+            }
+            m
+        };
+        // a path with a space in it is several words
+        if !(word == "<path>" && words.last().is_some_and(|l| l == "<path>")) {
+            words.push(word);
+        }
+        prev = w;
+    }
+    words.join(" ")
 }
 
 impl PackFailureGate {
@@ -1421,6 +1453,35 @@ fn init_sparse_backend<'a>(
     ))
 }
 
+/// What `run` asks of the worker loop after one command.
+enum Flow {
+    Next,
+    Shutdown,
+}
+
+/// Hand each queued foreground command to `run`, behind the latch guard: a command that would prefill or generate on an
+/// unreliable session is refused (one `Error`) and never reaches `run`, whatever `run` is. Returns whether any command was
+/// taken, or `None` once `run` asked to shut down.
+fn drain_foreground(
+    fg: &mut FgState,
+    pending_cmd: &mut Option<WorkerCmd>,
+    cmd_rx: &Receiver<WorkerCmd>,
+    evt_tx: &Sender<WorkerEvent>,
+    mut run: impl FnMut(&mut FgState, WorkerCmd) -> Flow,
+) -> Option<bool> {
+    let mut handled = false;
+    while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
+        handled = true;
+        if refuse_while_latched(fg, &cmd, evt_tx) {
+            continue;
+        }
+        if let Flow::Shutdown = run(fg, cmd) {
+            return None;
+        }
+    }
+    Some(handled)
+}
+
 fn run_worker_thread(
     cfg: WorkerConfig,
     shadow: Arc<Mutex<ShadowStore>>,
@@ -1492,15 +1553,11 @@ fn run_worker_thread(
         // ---------------------------------------------------------------------
         // Priority 1: Drain foreground commands immediately!
         // ---------------------------------------------------------------------
-        let mut handled_cmd = false;
-        while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok()) {
-            handled_cmd = true;
+        let drained = drain_foreground(&mut fg, &mut pending_cmd, &cmd_rx, &evt_tx, |fg, cmd| {
             match cmd {
-                // First arm, so every foreground command meets the latch before it can touch the engine.
-                cmd if refuse_while_latched(&mut fg, &cmd, &evt_tx) => {}
                 WorkerCmd::Shutdown => {
                     fg.backup = None;
-                    return;
+                    return Flow::Shutdown;
                 }
                 WorkerCmd::PackNow => {
                     if shadow_disabled {
@@ -1540,7 +1597,7 @@ fn run_worker_thread(
                         toks.extend(tk.encode(&msg, true));
                         let temp = fg.temp;
                         if let Err(e) =
-                            fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, true, false, temp)
+                            fg_prefill(&eng, sparse.as_mut(), fg, &toks, true, false, temp)
                         {
                             let e = fg.abandon_turn(mark, e);
                             let _ = evt_tx.send(WorkerEvent::Error(e));
@@ -1601,7 +1658,7 @@ fn run_worker_thread(
                             }
                         }
                     } else {
-                        clear_session(&mut fg, &eng, sparse.as_mut());
+                        clear_session(fg, &eng, sparse.as_mut());
                         sparse = None;
                         let new_ctx = eng.max_ctx;
                         let lbl = format!("DENSE {}", fmt_tok_compact(new_ctx));
@@ -1617,7 +1674,7 @@ fn run_worker_thread(
                     }
                 }
                 WorkerCmd::ClearSession => {
-                    clear_session(&mut fg, &eng, sparse.as_mut());
+                    clear_session(fg, &eng, sparse.as_mut());
                     let _ = evt_tx.send(WorkerEvent::Telemetry(fg.telemetry.clone()));
                     let _ = evt_tx.send(WorkerEvent::Info("session context cleared".to_string()));
                 }
@@ -1630,7 +1687,7 @@ fn run_worker_thread(
                         let _ = evt_tx.send(WorkerEvent::Error(
                             ".ikv mounting is disabled in --no-ikv mode".to_string(),
                         ));
-                        continue;
+                        return Flow::Next;
                     }
                     emit_status(ShadowWorkerStatus::PausedGpuActive);
                     if sparse.is_none() {
@@ -1645,7 +1702,7 @@ fn run_worker_thread(
                             &eng,
                             sparse.is_some(),
                             &tk,
-                            &mut fg,
+                            fg,
                             &shadow,
                             &rel_path,
                             &abs_path,
@@ -1657,7 +1714,7 @@ fn run_worker_thread(
                     match ready_ikv {
                         Ok(cart_path) => {
                             if let Err(e) =
-                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                             {
                                 let _ = evt_tx.send(WorkerEvent::Error(e));
                             } else {
@@ -1678,7 +1735,7 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
-                                    &mut fg,
+                                    fg,
                                     &open,
                                     false,
                                     false,
@@ -1687,12 +1744,12 @@ fn run_worker_thread(
                                     let e = fg.abandon_turn(mark, e);
                                     let _ = evt_tx.send(WorkerEvent::Error(e));
                                 } else {
-                                    match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &cart_path) {
+                                    match fg_stitch_ikv(&eng, sparse.as_mut(), fg, &cart_path) {
                                         Ok((toks, ms, bytes)) => {
                                             if let Err(e) = fg_prefill(
                                                 &eng,
                                                 sparse.as_mut(),
-                                                &mut fg,
+                                                fg,
                                                 &close,
                                                 false,
                                                 false,
@@ -1700,7 +1757,7 @@ fn run_worker_thread(
                                             ) {
                                                 let e = fg.abandon_turn(mark, e);
                                                 let _ = evt_tx.send(WorkerEvent::Error(e));
-                                                continue;
+                                                return Flow::Next;
                                             }
                                             let _ = evt_tx
                                                 .send(WorkerEvent::Telemetry(fg.telemetry.clone()));
@@ -1733,10 +1790,10 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+                        return Flow::Next;
                     }
                     let u_str = format!("<|message_user|><|content_text|>{text}<|end_message|>");
                     let mut u_toks = Vec::new();
@@ -1748,7 +1805,7 @@ fn run_worker_thread(
                     let user_start = fg.pos + usize::from(fg.pending.is_some());
                     u_toks.extend(tk.encode(&u_str, true));
                     let temp = fg.temp;
-                    match fg_prefill(&eng, sparse.as_mut(), &mut fg, &u_toks, false, true, temp)
+                    match fg_prefill(&eng, sparse.as_mut(), fg, &u_toks, false, true, temp)
                     {
                         Ok(Some(first)) => {
                             if !fg.pinned_first_user {
@@ -1768,7 +1825,7 @@ fn run_worker_thread(
                                 sparse.as_mut(),
                                 &tk,
                                 &cfg,
-                                &mut fg,
+                                fg,
                                 first,
                                 ttft_ms,
                                 &cancel_gen,
@@ -1789,10 +1846,10 @@ fn run_worker_thread(
                     }
                     let t_turn = Instant::now();
                     if let Err(e) =
-                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg)
+                        ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, fg)
                     {
                         let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+                        return Flow::Next;
                     }
 
                     // Emit Inkling-native `<|message_tool|>{fn}<|content_text|>{body}<|end_message|>`
@@ -1833,7 +1890,7 @@ fn run_worker_thread(
                                 if let Err(e) = fg_prefill(
                                     &eng,
                                     sparse.as_mut(),
-                                    &mut fg,
+                                    fg,
                                     &pending_toks,
                                     false,
                                     false,
@@ -1844,7 +1901,7 @@ fn run_worker_thread(
                                 }
                                 pending_toks.clear();
 
-                                match fg_stitch_ikv(&eng, sparse.as_mut(), &mut fg, &ikv_path) {
+                                match fg_stitch_ikv(&eng, sparse.as_mut(), fg, &ikv_path) {
                                     Ok((toks, ms, bytes)) => {
                                         let _ = evt_tx.send(WorkerEvent::IkvMounted {
                                             rel_path: rel_path.clone(),
@@ -2051,7 +2108,7 @@ fn run_worker_thread(
                                                     if let Err(e) = fg_prefill(
                                                         &eng,
                                                         sparse.as_mut(),
-                                                        &mut fg,
+                                                        fg,
                                                         &pending_toks,
                                                         false,
                                                         false,
@@ -2066,7 +2123,7 @@ fn run_worker_thread(
                                                 match fg_stitch_ikv_slice(
                                                     &eng,
                                                     sparse.as_mut(),
-                                                    &mut fg,
+                                                    fg,
                                                     &cart,
                                                     t_start,
                                                     stitch_end,
@@ -2123,14 +2180,14 @@ fn run_worker_thread(
                     if let Some(e) = failure {
                         let e = fg.abandon_turn(mark, e);
                         let _ = evt_tx.send(WorkerEvent::Error(e));
-                        continue;
+                        return Flow::Next;
                     }
 
                     let temp = fg.temp;
                     match fg_prefill(
                         &eng,
                         sparse.as_mut(),
-                        &mut fg,
+                        fg,
                         &pending_toks,
                         false,
                         true,
@@ -2144,7 +2201,7 @@ fn run_worker_thread(
                                 sparse.as_mut(),
                                 &tk,
                                 &cfg,
-                                &mut fg,
+                                fg,
                                 first,
                                 ttft_ms,
                                 &cancel_gen,
@@ -2159,7 +2216,11 @@ fn run_worker_thread(
                     }
                 }
             }
-        }
+            Flow::Next
+        });
+        let Some(handled_cmd) = drained else {
+            return;
+        };
 
         if handled_cmd {
             // Clear `fg_urgent` only after draining every queued foreground command.
@@ -2576,37 +2637,108 @@ mod gpu_failure_tests {
         assert!(error_text(&evs[1]).contains(METAL));
     }
 
-    #[test]
-    fn error_class_drops_numbers_paths_and_detail() {
-        assert_eq!(error_class("Metal command buffer failed (status=Error, error=x (code 8))"), "Metal command buffer failed");
-        assert_eq!(error_class("write alignment pad: No space left on device"), "write alignment pad");
-        assert_eq!(error_class("document (9 tok + 4 prefix) exceeds engine max_ctx=8"), "document");
-        assert_eq!(error_class("disk full"), "disk full");
+    fn every_cmd() -> Vec<WorkerCmd> {
+        let mut v = refused_cmds();
+        v.extend([
+            WorkerCmd::PackNow,
+            WorkerCmd::SetTemp(0.0),
+            WorkerCmd::SetBackend(None),
+            WorkerCmd::ClearSession,
+            WorkerCmd::Shutdown,
+        ]);
+        v
     }
 
-    /// One `PackError` naming the file; the same class of error again is silent even with other numbers and detail; another
-    /// class, `rearm` (a successful pack or `/clear`) speak again.
+    fn variant(cmd: &WorkerCmd) -> String {
+        format!("{cmd:?}").split([' ', '(', '{']).next().unwrap().to_string()
+    }
+
+    /// Drives the worker's drain with every command kind queued. Latched: the four commands that use the foreground state
+    /// are refused (one `Error` each) and never reach the handler; the rest (including `/clear`, which is the way out, and
+    /// `Shutdown`) do. Not latched: all reach the handler. A guard that is skipped, wrong, or after the handler fails this.
+    #[test]
+    fn drain_refuses_foreground_commands_while_latched_and_passes_the_rest() {
+        for latched in [true, false] {
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            for c in every_cmd() {
+                cmd_tx.send(c).unwrap();
+            }
+            let mut fg = FgState::new(4096, 0.5, 1.0);
+            if latched {
+                fg.latch("boom".to_string());
+            }
+            let mut seen = Vec::new();
+            let mut pending = None;
+            let out = drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, cmd| {
+                seen.push(variant(&cmd));
+                if matches!(cmd, WorkerCmd::Shutdown) { Flow::Shutdown } else { Flow::Next }
+            });
+            assert_eq!(out, None, "Shutdown ends the drain");
+            let all = ["UserMessage", "ToolResultsBatch", "MountFile", "SetEffort", "PackNow", "SetTemp", "SetBackend", "ClearSession", "Shutdown"];
+            let want: Vec<&str> = if latched { all[4..].to_vec() } else { all.to_vec() };
+            assert_eq!(seen, want, "latched={latched}");
+            drop(evt_tx);
+            let errs = events(evt_rx);
+            assert_eq!(errs.len(), if latched { 4 } else { 0 }, "latched={latched}");
+        }
+    }
+
+    /// A command queued behind `pending_cmd` is also drained, and the drain reports nothing taken when both are empty.
+    #[test]
+    fn drain_reports_whether_it_took_anything() {
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, _evt_rx) = mpsc::channel();
+        let mut fg = FgState::new(4096, 0.5, 1.0);
+        let mut pending = None;
+        assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(false));
+        pending = Some(WorkerCmd::PackNow);
+        assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(true));
+    }
+
+    #[test]
+    fn error_class_groups_by_kind_not_by_file_and_keeps_metal_causes_apart() {
+        // the same failure on two files: one class
+        let a = error_class("write /w/.shadow-ikv/00ab12.ikv.tmp: No space left on device (os error 28)");
+        let b = error_class("write /w/sub dir/.shadow-ikv/99cd34.ikv.tmp: No space left on device (os error 28)");
+        assert_eq!(a, b);
+        assert_eq!(
+            error_class("document (9 tok + 4 prefix = 13 tok) exceeds engine max_ctx=8; pass -c 64"),
+            error_class("document (1200 tok + 4 prefix = 1204 tok) exceeds engine max_ctx=8; pass -c 1216"),
+        );
+        // different errors: different classes
+        assert_ne!(a, error_class("write /w/x.ikv.tmp: Input/output error (os error 5)"));
+        assert_ne!(a, error_class("disk full"));
+        // two Metal causes stay apart, one cause on two buffers does not
+        let oom = "Metal command buffer failed (status=Error, error=Insufficient Memory (domain MTLCommandBufferErrorDomain, code 8))";
+        let inv = "Metal command buffer failed (status=Error, error=Invalid Resource (domain MTLCommandBufferErrorDomain, code 9))";
+        assert_ne!(error_class(oom), error_class(inv));
+        let other_code = oom.replace("code 8", "code 3");
+        assert_ne!(error_class(oom), error_class(&other_code));
+        assert_eq!(error_class(oom), error_class(oom));
+    }
+
+    /// One `PackError` naming the file; the same class of error on another file is silent; another class (a different Metal
+    /// cause included), `rearm` (a successful pack or `/clear`) speak again.
     #[test]
     fn shadow_pack_failure_sends_an_error_naming_the_file() {
         let (tx, rx) = mpsc::channel();
         let mut gate = PackFailureGate::default();
-        gate.report(&tx, "src/a.rs", "Metal command buffer failed (status=Error, error=x (code 8))");
-        gate.report(&tx, "src/b.rs", "Metal command buffer failed (status=Error, error=y (code 9))");
-        gate.report(&tx, "src/c.rs", "disk full");
+        gate.report(&tx, "src/a.rs", "write /w/.shadow-ikv/aa.ikv.tmp: No space left on device (os error 28)");
+        gate.report(&tx, "src/b.rs", "write /w/.shadow-ikv/bb.ikv.tmp: No space left on device (os error 28)");
+        gate.report(&tx, "src/c.rs", "Metal command buffer failed (status=Error, error=Insufficient Memory (domain D, code 8))");
+        gate.report(&tx, "src/d.rs", "Metal command buffer failed (status=Error, error=Invalid Resource (domain D, code 9))");
         gate.rearm();
-        gate.report(&tx, "src/d.rs", "disk full");
+        gate.report(&tx, "src/e.rs", "write /w/.shadow-ikv/ee.ikv.tmp: No space left on device (os error 28)");
         drop(tx);
-        let evs: Vec<(String, String)> = events(rx)
+        let files: Vec<String> = events(rx)
             .into_iter()
             .map(|e| match e {
-                WorkerEvent::PackError { file, msg } => (file, msg),
+                WorkerEvent::PackError { file, .. } => file,
                 _ => panic!("expected WorkerEvent::PackError"),
             })
             .collect();
-        assert_eq!(evs.len(), 3, "{evs:?}");
-        assert!(evs[0].0 == "src/a.rs" && evs[0].1.contains("code 8"), "{:?}", evs[0]);
-        assert!(evs[1].0 == "src/c.rs" && evs[1].1.contains("disk full"), "{:?}", evs[1]);
-        assert!(evs[2].0 == "src/d.rs", "{:?}", evs[2]);
+        assert_eq!(files, ["src/a.rs", "src/c.rs", "src/d.rs", "src/e.rs"]);
     }
 
     /// `/clear` rearms the gate, so a failure that was already reported speaks again in the new session.
