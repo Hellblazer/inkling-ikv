@@ -2791,7 +2791,7 @@ mod tests {
     }
 
     fn temp_app(tag: &str) -> (AgentApp, mpsc::Sender<WorkerEvent>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("inkling_tui_unit_{}_{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lethe_tui_unit_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let shadow_dir = dir.join(".shadow-ikv");
         std::fs::create_dir_all(&shadow_dir).expect("create workdir");

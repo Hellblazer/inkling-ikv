@@ -287,7 +287,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
             let p = std::env::temp_dir().join(format!(
-                "inkling_harness_test_{}_{}_{seq}",
+                "lethe_harness_test_{}_{}_{seq}",
                 label,
                 std::process::id()
             ));

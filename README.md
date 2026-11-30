@@ -26,7 +26,7 @@ git clone https://github.com/Hellblazer/phlegethon ../phlegethon
 cargo +1.95.0 build --release --locked
 ```
 
-Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), does not build this crate: the TUI worker and the stitch helpers call waits that return a `Result` (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`), and the dev-dependency turns on the `test-inject` feature. Both come from the `phlegethon` fork. The oldest `phlegethon` commit this crate builds against is `b200da4`, the one that renamed the engine crate from `inkling` to `phlegethon`; that is on `feature/qwen-coprocessor-stack-adopt-phlegethon` until its pull request is squash-merged, and after that it is `main`.
+Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), does not build this crate: the TUI worker and the stitch helpers call waits that return a `Result` (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`), and the dev-dependency turns on the `test-inject` feature. Both come from the `phlegethon` fork. The oldest usable engine is `phlegethon` `main` from the rename onward; anything before it still names the crate `inkling`.
 
 ## Usage
 
@@ -94,7 +94,7 @@ sudo sysctl iogpu.wired_limit_mb=20480   # example: 20 GB for the GPU
 sudo sysctl iogpu.wired_limit_mb=0       # back to the default (a reboot also resets it)
 ```
 
-A run that stops this way ends without cleanup. The next `check` removes the leftover `/tmp/lethe_test_<pid>_*.ikv` files of processes that no longer exist (and the `/tmp/inkling_ikv_test_<pid>_*.ikv` files that builds before the rename left), and the next `task-bench` does the same for its `/tmp/inkling_tb_<pid>_*.ikv` files. `task-bench` also keeps `--json` current after every finished task (`"complete": false` until the last one is done) when the target is a regular file or does not exist yet. A target that cannot be replaced (a symlink, `/dev/stdout`, a fifo) gets one document, written at the end.
+A run that stops this way ends without cleanup. The next `check` removes the leftover `/tmp/lethe_test_<pid>_*.ikv` files of processes that no longer exist, and the next `task-bench` does the same for its `/tmp/lethe_tb_<pid>_*.ikv` files. `task-bench` also keeps `--json` current after every finished task (`"complete": false` until the last one is done) when the target is a regular file or does not exist yet. A target that cannot be replaced (a symlink, `/dev/stdout`, a fifo) gets one document, written at the end.
 
 ## Tests
 

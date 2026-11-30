@@ -3630,7 +3630,6 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
 
     // A Metal failure aborts without running destructors, so earlier runs may have left files.
     crate::tempfiles::sweep_stale_tmp(crate::tempfiles::CHECK_PREFIX);
-    crate::tempfiles::sweep_stale_tmp(crate::tempfiles::LEGACY_CHECK_PREFIX);
 
     let d = decode_steps.clamp(8, 96);
     let gen_len = d.max(64);
@@ -4374,7 +4373,7 @@ mod tests {
         for &kv_fmt in &[KV_FMT_FP16, KV_FMT_WHT_KV4, KV_FMT_WHT_K3V2] {
             let p_str = tmp_guard.track(
                 std::env::temp_dir()
-                    .join(format!("inkling_subrange_test_{pid}_fmt{kv_fmt}.ikv"))
+                    .join(format!("lethe_subrange_test_{pid}_fmt{kv_fmt}.ikv"))
                     .to_string_lossy()
                     .to_string(),
             );

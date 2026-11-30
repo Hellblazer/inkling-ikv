@@ -3113,7 +3113,7 @@ mod engine_failure_tests {
 
     impl Wk {
         fn start(sparse: bool, tag: &str) -> Wk {
-            let dir = std::env::temp_dir().join(format!("inkling_wk_unit_{}_{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("lethe_wk_unit_{}_{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let shadow_dir = dir.join(".shadow-ikv");
             std::fs::create_dir_all(&shadow_dir).unwrap();
@@ -3673,7 +3673,7 @@ mod gpu_verify_tests {
                 let doc = crate::ikv::format_file_document(rel_path, &text);
                 let ftoks = tk.encode(&doc, false);
                 let h = crate::ikv::fnv1a_bytes(text.as_bytes());
-                let out_p = std::env::temp_dir().join(format!("inkling_verify_{ikv_name}"));
+                let out_p = std::env::temp_dir().join(format!("lethe_verify_{ikv_name}"));
                 crate::ikv::pack_tokens_to_ikv(
                     &eng,
                     &tk,
@@ -3946,7 +3946,7 @@ mod gpu_verify_tests {
         let file_toks = tk.encode(&doc, false);
 
         let tmp_ikv = std::env::temp_dir().join(format!(
-            "inkling_verify_range_slice_{}.ikv",
+            "lethe_verify_range_slice_{}.ikv",
             std::process::id()
         ));
         let tmp_ikv_str = tmp_ikv.to_string_lossy().to_string();

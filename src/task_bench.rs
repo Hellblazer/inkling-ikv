@@ -1316,7 +1316,7 @@ fn run_suite(
     drop(raw_snap);
 
     // -------------------------------------------------------------------------
-    // Pack Each File COMPLETELY STANDALONE into `/tmp/inkling_tb_*.ikv` (`WHT-K3V2`, prefix-conditioned)
+    // Pack Each File COMPLETELY STANDALONE into `/tmp/lethe_tb_*.ikv` (`WHT-K3V2`, prefix-conditioned)
     // -------------------------------------------------------------------------
     let pid = std::process::id();
     let tag = suite_name.to_ascii_lowercase().replace(' ', "_");
@@ -1330,7 +1330,7 @@ fn run_suite(
         files.len()
     );
     for (i, f) in files.iter().enumerate() {
-        let p = tmp.track(format!("/tmp/inkling_tb_{pid}_{tag}_k3v2_f{i}.ikv"));
+        let p = tmp.track(format!("/tmp/lethe_tb_{pid}_{tag}_k3v2_f{i}.ikv"));
         let m = pack_tokens_to_ikv(
             eng,
             tk,
@@ -1424,7 +1424,7 @@ fn run_suite(
     if opts.with_kv4 {
         let mut kv4_paths = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
-            let p = tmp.track(format!("/tmp/inkling_tb_{pid}_{tag}_kv4_f{i}.ikv"));
+            let p = tmp.track(format!("/tmp/lethe_tb_{pid}_{tag}_kv4_f{i}.ikv"));
             let m = pack_tokens_to_ikv(
                 eng,
                 tk,
@@ -2154,7 +2154,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         println!("\n[task-bench] JSON summary written to {}", opts.json_out);
     }
     println!(
-        "[task-bench] Completed all {n_all} tasks in {:.1}s | final phys_footprint {:.2} GiB | temporary /tmp/inkling_tb_*.ikv files cleaned up.",
+        "[task-bench] Completed all {n_all} tasks in {:.1}s | final phys_footprint {:.2} GiB | temporary /tmp/lethe_tb_*.ikv files cleaned up.",
         total_wall_s,
         proc_phys_footprint_bytes() as f64 / (1u64 << 30) as f64
     );
@@ -2217,7 +2217,7 @@ mod tests {
     }
 
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("inkling_tbjson_unit_{}_{tag}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("lethe_tbjson_unit_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

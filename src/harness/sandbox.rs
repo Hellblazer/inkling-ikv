@@ -277,7 +277,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let seq = SBX_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
             let p = PathBuf::from("/tmp").join(format!(
-                "inkling_sandbox_test_{label}_{}_{seq}",
+                "lethe_sandbox_test_{label}_{}_{seq}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&p);
@@ -455,7 +455,7 @@ mod tests {
         // 2. Outside-workdir write to $HOME MUST BE DENIED by kernel
         let home = std::env::var("HOME").expect("HOME env var");
         let escape_target = PathBuf::from(&home).join(format!(
-            ".inkling_sandbox_test_should_fail_{}",
+            ".lethe_sandbox_test_should_fail_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&escape_target);

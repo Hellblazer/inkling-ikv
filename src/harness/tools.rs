@@ -940,7 +940,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp = parent.join(format!(".{fname}.inkling.tmp.{}", std::process::id()));
+    let tmp = parent.join(format!(".{fname}.lethe.tmp.{}", std::process::id()));
     std::fs::write(&tmp, data).map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
