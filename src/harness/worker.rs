@@ -577,6 +577,7 @@ struct SparseBackend<'a> {
     sess: Kv256kSession,
 }
 
+#[derive(Debug)]
 enum PrefillFirst {
     Greedy(u32),
     Logits(Vec<f32>),
@@ -637,20 +638,18 @@ struct PackFailureGate {
     last_class: Option<String>,
 }
 
-/// The kind of an error, for deduplication: the text after the last `": "` (an I/O error is "<what it was doing> <path>:
-/// <cause>"), with each path-like word replaced by `<path>` and each number by `#`, except the number after `code` (a Metal
-/// error code names the cause). Two files that fail the same way ("No space left on device (os error #)", "document (# tok
-/// + # prefix) exceeds ...") share a class; two Metal causes ("... Insufficient Memory ... code 8", "... Invalid Resource
-/// ... code 9") do not.
+/// The kind of an error, for deduplication: the text after the last `": "` (an I/O error reads "<what it was doing> <path>:
+/// <cause>", so this drops the path, spaces in it included), with each number replaced by `#` except the one after `code`
+/// (a Metal error code names the cause). Two files that fail the same way ("No space left on device (os error #)",
+/// "document (# tok + # prefix) exceeds ...") share a class; two Metal causes ("... Insufficient Memory ... code 8",
+/// "... Invalid Resource ... code 9") do not.
 fn error_class(err: &str) -> String {
-    let err = err.rsplit_once(": ").map_or(err, |(_, kind)| kind);
+    let kind = err.rsplit_once(": ").map_or(err, |(_, kind)| kind);
     let mut prev = "";
     let mut words: Vec<String> = Vec::new();
-    for w in err.split_whitespace() {
-        let word = if w.contains('/') || w.contains(".ikv") {
-            "<path>".to_string()
-        } else if prev == "code" {
-            w.to_string()
+    for w in kind.split_whitespace() {
+        if prev == "code" {
+            words.push(w.to_string());
         } else {
             let mut m = String::with_capacity(w.len());
             let mut in_digits = false;
@@ -665,11 +664,7 @@ fn error_class(err: &str) -> String {
                     m.push(c);
                 }
             }
-            m
-        };
-        // a path with a space in it is several words
-        if !(word == "<path>" && words.last().is_some_and(|l| l == "<path>")) {
-            words.push(word);
+            words.push(m);
         }
         prev = w;
     }
@@ -691,6 +686,16 @@ impl PackFailureGate {
 
     fn rearm(&mut self) {
         self.last_class = None;
+    }
+
+    /// Account for one finished background pack: a success rearms the gate, a failure is reported (or stays silent when its
+    /// class was just reported), a preemption is neither.
+    fn note_outcome(&mut self, evt_tx: &Sender<WorkerEvent>, rel_path: &str, outcome: &Result<PackOutcome, String>) {
+        match outcome {
+            Ok(PackOutcome::Done(_)) => self.rearm(),
+            Ok(PackOutcome::Preempted) => {}
+            Err(e) => self.report(evt_tx, rel_path, e),
+        }
     }
 }
 
@@ -1161,6 +1166,55 @@ impl StreamDecoder {
     }
 }
 
+/// Draw a token from a logits row read on the CPU. A NaN anywhere in the row is a GPU fault (the engine's own
+/// `Sampler::sample_or_abort` treats it so), not a row to sample around: the error names how many there were, and the worker
+/// latches instead of aborting, which would skip the terminal restore. The GPU argmax (`PrefillFirst::Greedy`, the greedy
+/// steps) is not checked, as in the engine.
+fn draw(sampler: &mut Sampler, row: &[f32]) -> Result<u32, String> {
+    #[cfg(test)]
+    let row = &*nan_hook::apply(row);
+    let nan = row.iter().filter(|x| x.is_nan()).count();
+    if nan > 0 {
+        return Err(format!("sampler: {nan} of {} logits were NaN", row.len()));
+    }
+    sampler.sample(row).ok_or_else(|| "sampler: no logits to draw from".to_string())
+}
+
+/// Test hook for `draw`: `arm(n, all)` turns the n-th next row into one that is NaN in one place (or everywhere, `all`).
+#[cfg(test)]
+mod nan_hook {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    static ALL: AtomicBool = AtomicBool::new(false);
+
+    pub fn arm(n: usize, all: bool) {
+        ALL.store(all, Ordering::SeqCst);
+        NTH.store(n, Ordering::SeqCst);
+    }
+
+    pub fn pending() -> bool {
+        NTH.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn apply(row: &[f32]) -> Cow<'_, [f32]> {
+        let hit = NTH
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| (k > 0).then(|| k - 1))
+            .is_ok_and(|prev| prev == 1);
+        if !hit || row.is_empty() {
+            return Cow::Borrowed(row);
+        }
+        let mut v = row.to_vec();
+        if ALL.load(Ordering::SeqCst) {
+            v.fill(f32::NAN);
+        } else {
+            v[0] = f32::NAN;
+        }
+        Cow::Owned(v)
+    }
+}
+
 /// A GPU failure ended generation: latch the session and say so, with the Metal text. Nothing further is decoded, and no
 /// `TurnComplete` is sent, so the TUI reports the error and clears its live output through the `Error` event like any other
 /// worker failure (and restores the terminal normally). The session is not usable afterwards: `pending` and the turn framing
@@ -1227,15 +1281,22 @@ fn fg_generate(
         eng.release_batch();
     }
     let t0 = Instant::now();
-    let mut tok = match first {
-        PrefillFirst::Greedy(t) => t,
-        PrefillFirst::Logits(lg) => sampler.sample(&lg),
+    let first_tok = match first {
+        PrefillFirst::Greedy(t) => Ok(t),
+        PrefillFirst::Logits(lg) => draw(&mut sampler, &lg),
         PrefillFirst::DenseEngine(g) => {
             if sampler.greedy() {
-                g
+                Ok(g)
             } else {
-                sampler.sample(eng.logits())
+                draw(&mut sampler, eng.logits())
             }
+        }
+    };
+    let mut tok = match first_tok {
+        Ok(t) => t,
+        Err(e) => {
+            fail_generation(fg, evt_tx, 0, &e);
+            return;
         }
     };
     let mut n = 1usize;
@@ -1269,7 +1330,7 @@ fn fg_generate(
                 sb.sess.next_tok = tok;
                 sb.pool
                     .step_single_logits_checked(&mut sb.sess)
-                    .map(|lg| sampler.sample(&lg))
+                    .and_then(|lg| draw(&mut sampler, &lg))
             };
             match next_res {
                 Ok(next_tok) => {
@@ -1363,7 +1424,13 @@ fn fg_generate(
                 return;
             }
             fg.pos += 1;
-            tok = sampler.sample(eng.logits());
+            tok = match draw(&mut sampler, eng.logits()) {
+                Ok(t) => t,
+                Err(e) => {
+                    fail_generation(fg, evt_tx, n, &e);
+                    return;
+                }
+            };
             n += 1;
             cancelled = cancel_gen.load(Ordering::Acquire);
             if tok != eos && !cancelled {
@@ -1407,7 +1474,7 @@ fn init_sparse_backend<'a>(
     eng: &'a Engine,
     cfg: &WorkerConfig,
 ) -> Result<(SparseBackend<'a>, usize, String), String> {
-    if !eng.hgemm {
+    if !eng.quad_hgemm() {
         return Err("Kv256k-Sparse requires M5 fp16 tensor path".to_string());
     }
     let sparse_ctx = resolve_sparse_ctx(cfg.ctx, cfg.ctx_set, cfg.sparse);
@@ -2364,6 +2431,7 @@ fn run_worker_thread(
             eng.shrink_kv();
         }
 
+        fg.pack_failures.note_outcome(&evt_tx, &entry.rel_path, &outcome);
         match outcome {
             Ok(PackOutcome::Preempted) => {
                 if let Ok(mut s) = shadow.lock() {
@@ -2373,7 +2441,6 @@ fn run_worker_thread(
                 // Loop immediately so foreground command runs in < 200 ms!
             }
             Ok(PackOutcome::Done(metrics)) => {
-                fg.pack_failures.rearm();
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_fresh(
                         &entry.rel_path,
@@ -2397,7 +2464,6 @@ fn run_worker_thread(
                 }
             }
             Err(e) => {
-                fg.pack_failures.report(&evt_tx, &entry.rel_path, &e);
                 if let Ok(mut s) = shadow.lock() {
                     let _ = s.mark_error(&entry.rel_path, e);
                 }
@@ -2696,6 +2762,22 @@ mod gpu_failure_tests {
         assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(true));
     }
 
+    fn sampler() -> Sampler {
+        Sampler::new(1.0, 8, 1.0, 0.0, 7)
+    }
+
+    /// A NaN anywhere in a CPU logits row is a GPU fault, counted in the text; a clean row draws a token.
+    #[test]
+    fn draw_refuses_a_row_with_any_nan_and_counts_them() {
+        let mut sm = sampler();
+        let tok = draw(&mut sm, &[0.0, 1.0, 2.0, 3.0]).expect("a clean row draws");
+        assert!(tok < 4);
+        assert_eq!(draw(&mut sm, &[f32::NAN; 4]).unwrap_err(), "sampler: 4 of 4 logits were NaN");
+        assert_eq!(draw(&mut sm, &[0.0, f32::NAN, 2.0, f32::NAN]).unwrap_err(), "sampler: 2 of 4 logits were NaN");
+        assert_eq!(draw(&mut sm, &[5.0, 1.0, 2.0, f32::NAN]).unwrap_err(), "sampler: 1 of 4 logits were NaN");
+        assert!(draw(&mut sm, &[]).is_err(), "an empty row has nothing to draw");
+    }
+
     #[test]
     fn error_class_groups_by_kind_not_by_file_and_keeps_metal_causes_apart() {
         // the same failure on two files: one class
@@ -2817,52 +2899,402 @@ mod gpu_failure_tests {
     }
 }
 
-/// Source-text checks for the engine-bound failure paths, which no test can reach without an engine and a way to make a
-/// command buffer fail. They stand in for the injection tests listed in the q40r.3 hand-back and go when those exist.
+/// Failure-injection tests against a real engine: `inkling::metal::inject` makes the n-th checked command-buffer wait report a
+/// failure, which reaches every pool call and dense step the worker waits with. All are `#[ignore]`d: they load the GGUF
+/// (`INKLING_GGUF=<path to Inkling-2-Mini-Q4_K_M.gguf>`), the injector is process-global and one engine fits in memory, so
+/// run them one at a time:
+///   INKLING_GGUF=... cargo +1.95.0 test --release --locked -- --ignored --test-threads=1 engine_failure_tests
+/// The `m5_` tests need the sparse backend, which needs the M5 fp16 tensor path; skip them elsewhere with `--skip m5_`.
 #[cfg(test)]
-mod engine_bound_pins {
-    /// The production half of this file (the test modules mention the same names).
-    fn prod_src() -> &'static str {
-        let s = include_str!("worker.rs");
-        &s[..s.find("\n#[cfg(test)]\nmod ").expect("test module")]
+mod engine_failure_tests {
+    use super::*;
+    use inkling::metal::inject;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    const USER: &str = "<|message_user|><|content_text|>Say hello.<|end_message|>";
+
+    fn model() -> String {
+        std::env::var("INKLING_GGUF").expect("set INKLING_GGUF to the Inkling-2-Mini Q4_K_M GGUF")
     }
 
-    /// Text of `src` from the first `from` to the next `to` after it.
-    fn between<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
-        let a = src.find(from).unwrap_or_else(|| panic!("missing {from:?}"));
-        let b = a + src[a..].find(to).unwrap_or_else(|| panic!("missing {to:?} after {from:?}"));
-        &src[a..b]
-    }
-
-    /// The sparse prefill latches on any pool error past the window check (the session may be ahead of `fg.pos`), and
-    /// returns the latched text.
-    #[test]
-    fn sparse_prefill_pool_error_latches() {
-        let f = between(prod_src(), "fn fg_prefill(", "fn ensure_system_initialized");
-        assert!(f.contains("Err(e) => return Err(fg.latch(e)),"), "{f}");
-    }
-
-    /// The sparse system-prompt load: an `Err` from the calibration or the session load latches (so the failed init is
-    /// refused until `/clear`).
-    #[test]
-    fn system_init_pool_calls_latch() {
-        let f = between(prod_src(), "fn ensure_system_initialized(", "/// Mount an `.ikv` cartridge");
-        for call in ["calibrate_dc_mean_from_engine_checked(", "load_session_from_engine_checked("] {
-            let stmt = between(f, call, ";");
-            assert!(stmt.contains(".map_err(|m| fg.latch("), "{call} Err must latch: {stmt}");
+    fn test_cfg(sparse: bool) -> WorkerConfig {
+        WorkerConfig {
+            model: model(),
+            ctx: 16384,
+            ctx_set: true,
+            kv_bits: 3,
+            pool_bits: 4,
+            effort: 0.1,
+            max_new: 8,
+            temp: 0.0,
+            top_p: 0.95,
+            no_shadow: true,
+            no_ikv: true,
+            sparse,
+            top_k_pages: 0,
+            no_tools: true,
+            system_prompt: "You are terse.".to_string(),
         }
     }
 
-    /// The sparse step-error arm behaves like the dense one: `fail_generation` and `return`, with no fall-through to
-    /// `dec.finish()` and `TurnComplete`.
+    fn drain(rx: &Receiver<WorkerEvent>) -> Vec<WorkerEvent> {
+        rx.try_iter().collect()
+    }
+
+    fn errors(evs: &[WorkerEvent]) -> Vec<&str> {
+        evs.iter()
+            .filter_map(|e| match e {
+                WorkerEvent::Error(m) => Some(m.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn completes(evs: &[WorkerEvent]) -> usize {
+        evs.iter().filter(|e| matches!(e, WorkerEvent::TurnComplete { .. })).count()
+    }
+
+    /// The failure the injector reports, once and not left armed.
+    fn assert_fired() {
+        assert!(!inject::pending(), "the injected failure was never reached");
+    }
+
+    /// The worker's own steps for a user turn up to the first sampled token.
+    fn start_turn(
+        eng: &Engine,
+        tk: &Tokenizer,
+        cfg: &WorkerConfig,
+        sparse: &mut Option<SparseBackend<'_>>,
+        fg: &mut FgState,
+    ) -> Result<PrefillFirst, String> {
+        ensure_system_initialized(eng, sparse.as_mut(), tk, cfg, fg)?;
+        let toks = tk.encode(USER, true);
+        let temp = fg.temp;
+        fg_prefill(eng, sparse.as_mut(), fg, &toks, false, true, temp)?.ok_or_else(|| "no first token".to_string())
+    }
+
+    /// What a generation failure, the refusal after it, and `/clear` do to a real engine, in one backend, for greedy and
+    /// sampled decoding.
+    fn flow(sparse_backend: bool) {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = test_cfg(sparse_backend);
+        let eng = Engine::load(&cfg.model, resolve_engine_ctx(cfg.ctx, cfg.sparse));
+        let tk = Tokenizer::load(&eng.g);
+        let mut sparse = if sparse_backend {
+            Some(init_sparse_backend(&eng, &cfg).expect("the sparse backend needs the M5 fp16 path (skip m5_ tests elsewhere)").0)
+        } else {
+            None
+        };
+        let max_ctx = sparse.as_ref().map_or(eng.max_ctx, |sb| sb.pool.cfg.max_ctx);
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        inject::fail_nth_checked_wait(0);
+
+        for temp in [0.0f32, 1.0] {
+            let label = format!("sparse={sparse_backend} temp={temp}");
+            let mut fg = FgState::new(max_ctx, 0.1, temp);
+
+            // a clean turn completes, with no Error
+            let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("clean turn starts");
+            fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, first, 0.0, &cancel, &tx);
+            let evs = drain(&rx);
+            assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "{label}: {evs:?}");
+            clear_session(&mut fg, &eng, sparse.as_mut());
+
+            // the first wait of the generation fails: one Error, no TurnComplete, the session latched
+            let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn starts");
+            drain(&rx);
+            inject::fail_nth_checked_wait(1);
+            fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, first, 0.0, &cancel, &tx);
+            assert_fired();
+            let evs = drain(&rx);
+            let errs = errors(&evs);
+            assert_eq!((errs.len(), completes(&evs)), (1, 0), "{label}: {evs:?}");
+            assert!(matches!(evs.last(), Some(WorkerEvent::Error(_))), "{label}: nothing follows the Error: {evs:?}");
+            assert!(errs[0].contains(inject::MSG) && errs[0].contains("generation (after"), "{label}: {}", errs[0]);
+            assert!(errs[0].ends_with(CLEAR_ADVICE), "{label}: {}", errs[0]);
+            assert!(fg.needs_clear.as_deref().is_some_and(|c| c.contains(inject::MSG)), "{label}");
+
+            // the next turn is refused, and names the cause
+            let refused = refuse_while_latched(&mut fg, &WorkerCmd::UserMessage { text: "hi".into() }, &tx);
+            let evs = drain(&rx);
+            assert!(refused && errors(&evs).len() == 1 && errors(&evs)[0].contains(inject::MSG), "{label}: {evs:?}");
+
+            // `/clear` recovers: the latch is gone and a full turn completes
+            clear_session(&mut fg, &eng, sparse.as_mut());
+            assert!(fg.needs_clear.is_none() && fg.pos == 0 && !fg.initialized, "{label}");
+            let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn after /clear starts");
+            fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, first, 0.0, &cancel, &tx);
+            let evs = drain(&rx);
+            assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "{label}: {evs:?}");
+            clear_session(&mut fg, &eng, sparse.as_mut());
+
+            // a NaN in a CPU logits row (sampled decoding only; the GPU argmax is not checked): one Error with the count, no
+            // TurnComplete, the session latched, for the first token and for a later step, whole row or one logit
+            if temp > 0.0 {
+                let all_nan = PrefillFirst::Logits(vec![f32::NAN; eng.n_vocab]);
+                let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn starts");
+                drop((first, drain(&rx)));
+                fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, all_nan, 0.0, &cancel, &tx);
+                let evs = drain(&rx);
+                assert!(errors(&evs).len() == 1 && completes(&evs) == 0 && fg.needs_clear.is_some(), "{label} nan row: {evs:?}");
+                assert!(errors(&evs)[0].contains(&format!("{0} of {0} logits were NaN", eng.n_vocab)), "{label}: {evs:?}");
+                clear_session(&mut fg, &eng, sparse.as_mut());
+                for (n, whole_row, after) in [(1usize, true, 0usize), (1, false, 0), (2, true, 1), (2, false, 1)] {
+                    let what = format!("{label} draw {n} whole_row={whole_row}");
+                    let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn starts");
+                    drain(&rx);
+                    nan_hook::arm(n, whole_row);
+                    fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, first, 0.0, &cancel, &tx);
+                    assert!(!nan_hook::pending(), "{what}: the poisoned draw was never reached");
+                    let evs = drain(&rx);
+                    let errs = errors(&evs);
+                    assert_eq!((errs.len(), completes(&evs)), (1, 0), "{what}: {evs:?}");
+                    assert!(errs[0].contains("NaN") && errs[0].contains(&format!("after {after} token(s)")), "{what}: {}", errs[0]);
+                    assert!(fg.needs_clear.is_some(), "{what}");
+                    clear_session(&mut fg, &eng, sparse.as_mut());
+                }
+                nan_hook::arm(0, false);
+            }
+
+            // the system prompt and the user prefill fail on their k-th wait (or make fewer waits and succeed): when they
+            // fail they return the latched text and leave the session refused until `/clear`
+            for k in 1..=2usize {
+                inject::fail_nth_checked_wait(k);
+                let r = ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg);
+                if inject::pending() {
+                    inject::fail_nth_checked_wait(0);
+                    r.unwrap_or_else(|e| panic!("{label} init k={k}: made fewer waits yet failed: {e}"));
+                    clear_session(&mut fg, &eng, sparse.as_mut());
+                    continue;
+                }
+                let e = r.expect_err("an injected failure was swallowed");
+                assert!(e.contains(inject::MSG) && e.ends_with(CLEAR_ADVICE), "{label} init k={k}: {e}");
+                assert!(fg.needs_clear.is_some() && !fg.initialized, "{label} init k={k}");
+                clear_session(&mut fg, &eng, sparse.as_mut());
+
+                ensure_system_initialized(&eng, sparse.as_mut(), &tk, &cfg, &mut fg).expect("init");
+                inject::fail_nth_checked_wait(k);
+                let toks = tk.encode(USER, true);
+                let r = fg_prefill(&eng, sparse.as_mut(), &mut fg, &toks, false, true, temp);
+                if inject::pending() {
+                    inject::fail_nth_checked_wait(0);
+                    r.unwrap_or_else(|e| panic!("{label} prefill k={k}: made fewer waits yet failed: {e}"));
+                } else {
+                    let e = r.expect_err("an injected failure was swallowed");
+                    assert!(e.contains(inject::MSG) && e.ends_with(CLEAR_ADVICE), "{label} prefill k={k}: {e}");
+                    assert!(fg.needs_clear.is_some(), "{label} prefill k={k}");
+                }
+                clear_session(&mut fg, &eng, sparse.as_mut());
+            }
+        }
+        inject::fail_nth_checked_wait(0);
+    }
+
     #[test]
-    fn sparse_step_error_fails_the_generation_and_returns() {
-        let arm = between(
-            prod_src(),
-            "fail_generation(fg, evt_tx, n, &format!(\"Kv256k step error",
-            "}\n            }\n        }\n        fg.pending",
-        );
-        assert!(arm.contains("return;") && !arm.contains("break"), "{arm}");
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF) and a Metal GPU"]
+    fn dense_generation_failure_is_refused_and_clear_recovers() {
+        flow(false);
+    }
+
+    #[test]
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF) and the M5 fp16 tensor path"]
+    fn m5_sparse_generation_failure_is_refused_and_clear_recovers() {
+        flow(true);
+    }
+
+    // ---- the real worker thread -------------------------------------------------------------------------------------
+
+    struct Wk {
+        h: Option<WorkerHandle>,
+        dir: PathBuf,
+    }
+
+    impl Wk {
+        fn start(sparse: bool, tag: &str) -> Wk {
+            let dir = std::env::temp_dir().join(format!("inkling_wk_unit_{}_{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let shadow_dir = dir.join(".shadow-ikv");
+            std::fs::create_dir_all(&shadow_dir).unwrap();
+            let store = ShadowStore::open(std::fs::canonicalize(&dir).unwrap(), shadow_dir).unwrap();
+            let h = WorkerHandle::spawn(test_cfg(sparse), Arc::new(Mutex::new(store)));
+            let w = Wk { h: Some(h), dir };
+            let evs = w.until(|e| matches!(e, WorkerEvent::Ready { .. } | WorkerEvent::InitError(_)));
+            assert!(matches!(evs.last(), Some(WorkerEvent::Ready { .. })), "{evs:?}");
+            if sparse {
+                let Some(WorkerEvent::Ready { kv_mode_label, .. }) = evs.last() else { unreachable!() };
+                assert!(kv_mode_label.starts_with("SPARSE"), "the sparse backend did not start: {kv_mode_label}");
+            }
+            w
+        }
+
+        fn h(&self) -> &WorkerHandle {
+            self.h.as_ref().expect("worker running")
+        }
+
+        fn until(&self, done: impl Fn(&WorkerEvent) -> bool) -> Vec<WorkerEvent> {
+            let mut v = Vec::new();
+            loop {
+                let e = self.h().evt_rx.recv_timeout(Duration::from_secs(60)).expect("no worker event in 60 s");
+                let d = done(&e);
+                v.push(e);
+                if d {
+                    return v;
+                }
+            }
+        }
+
+        /// One user turn: every event up to its `TurnComplete` or `Error`.
+        fn turn(&self) -> Vec<WorkerEvent> {
+            self.h().send_fg(WorkerCmd::UserMessage { text: "Say hello.".into() });
+            self.until(|e| matches!(e, WorkerEvent::TurnComplete { .. } | WorkerEvent::Error(_)))
+        }
+
+        fn clear(&self) {
+            self.h().send_fg(WorkerCmd::ClearSession);
+            let evs = self.until(|e| matches!(e, WorkerEvent::Info(m) if m.contains("cleared")));
+            assert_eq!(errors(&evs).len(), 0, "{evs:?}");
+        }
+
+        /// Whether a turn started right after `/clear` fails when the `n`-th wait is made to fail.
+        fn fails_at(&self, n: usize) -> bool {
+            self.clear();
+            inject::fail_nth_checked_wait(n);
+            let evs = self.turn();
+            let failed = errors(&evs).len() == 1;
+            inject::fail_nth_checked_wait(0);
+            failed
+        }
+
+        /// The number of checked waits one fresh turn makes: the largest `n` for which wait `n` still fails the turn.
+        fn waits_per_turn(&self) -> usize {
+            assert!(self.fails_at(1), "a turn makes no checked wait");
+            let (mut lo, mut hi) = (1usize, 4096usize);
+            assert!(!self.fails_at(hi), "a turn makes {hi} or more waits");
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if self.fails_at(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+    }
+
+    impl Drop for Wk {
+        fn drop(&mut self) {
+            inject::fail_nth_checked_wait(0);
+            if let Some(h) = self.h.take() {
+                h.shutdown(); // joins: the engine is freed before the next test loads one
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Through the real worker loop: the last wait of a turn fails (a generation step), the turn ends with one `Error` and no
+    /// `TurnComplete`, each command that needs the session is refused naming the cause, `/clear` recovers, and so does a
+    /// switch of backend (to sparse only where the sparse backend exists; elsewhere the refusal to enable it).
+    fn worker_flow(sparse: bool, tag: &str) {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let w = Wk::start(sparse, tag);
+        let evs = w.turn();
+        assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "{evs:?}");
+        let n = w.waits_per_turn();
+
+        w.clear();
+        inject::fail_nth_checked_wait(n);
+        let evs = w.turn();
+        assert_fired();
+        let errs = errors(&evs);
+        assert_eq!((errs.len(), completes(&evs)), (1, 0), "{evs:?}");
+        assert!(errs[0].contains(inject::MSG) && errs[0].contains("generation (after") && errs[0].ends_with(CLEAR_ADVICE), "{}", errs[0]);
+
+        for (cmd, what) in [
+            (WorkerCmd::UserMessage { text: "again".into() }, "message not sent"),
+            (WorkerCmd::SetEffort(0.5), "effort change not sent"),
+            (WorkerCmd::ToolResultsBatch { items: Vec::new() }, "tool results not sent"),
+        ] {
+            w.h().send_fg(cmd);
+            let evs = w.until(|e| matches!(e, WorkerEvent::Error(_)));
+            let errs = errors(&evs);
+            assert!(errs[0].starts_with(what) && errs[0].contains(inject::MSG), "{what}: {}", errs[0]);
+        }
+
+        w.clear();
+        let evs = w.turn();
+        assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "after /clear: {evs:?}");
+
+        // a switch of backend also recovers: latch again, then switch
+        w.clear();
+        inject::fail_nth_checked_wait(n);
+        assert_eq!(errors(&w.turn()).len(), 1);
+        w.h().send_fg(WorkerCmd::SetBackend(Some(!sparse)));
+        let evs = w.until(|e| matches!(e, WorkerEvent::BackendChanged { .. } | WorkerEvent::Error(_)));
+        match evs.last() {
+            Some(WorkerEvent::BackendChanged { .. }) => {}
+            // the sparse backend does not exist here (no M5 fp16 path): the worker says so and stays on the dense one
+            Some(WorkerEvent::Error(m)) if !sparse => assert!(m.contains("failed to enable Kv256k-Sparse"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let evs = w.turn();
+        assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "after the backend switch: {evs:?}");
+    }
+
+    #[test]
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF) and a Metal GPU"]
+    fn dense_worker_survives_a_gpu_failure_and_clear_recovers() {
+        worker_flow(false, "dense");
+    }
+
+    #[test]
+    #[ignore = "needs the Inkling-2-Mini GGUF (INKLING_GGUF) and the M5 fp16 tensor path"]
+    fn m5_sparse_worker_survives_a_gpu_failure_and_clear_and_backend_switch_recover() {
+        worker_flow(true, "sparse");
+    }
+
+    // ---- no engine needed ---------------------------------------------------------------------------------------------
+
+    fn done() -> Result<PackOutcome, String> {
+        Ok(PackOutcome::Done(crate::ikv::PackMetrics {
+            n_tokens: 1,
+            kv_format: 0,
+            prefill_ms: 0.0,
+            pack_write_ms: 0.0,
+            raw_fp16_bytes: 0,
+            ikv_file_bytes: 0,
+            full_bytes: 0,
+            swa_bytes: 0,
+            sketch_bytes: 0,
+            cs_bytes: 0,
+            content_hash: 0,
+        }))
+    }
+
+    /// The success path of a background pack rearms the gate (so the same failure after a good pack is reported again), a
+    /// preemption leaves it alone, and a failure of an already-reported class stays silent.
+    #[test]
+    fn a_successful_pack_rearms_the_failure_gate() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = PackFailureGate::default();
+        let enospc: Result<PackOutcome, String> = Err("write /w/a.ikv.tmp: No space left on device (os error 28)".into());
+        gate.note_outcome(&tx, "a.rs", &enospc);
+        gate.note_outcome(&tx, "b.rs", &enospc);
+        gate.note_outcome(&tx, "c.rs", &Ok(PackOutcome::Preempted));
+        gate.note_outcome(&tx, "d.rs", &enospc);
+        gate.note_outcome(&tx, "e.rs", &done());
+        gate.note_outcome(&tx, "f.rs", &enospc);
+        drop(tx);
+        let files: Vec<String> = rx
+            .try_iter()
+            .map(|e| match e {
+                WorkerEvent::PackError { file, .. } => file,
+                _ => panic!("expected PackError"),
+            })
+            .collect();
+        assert_eq!(files, ["a.rs", "f.rs"]);
     }
 }
 
