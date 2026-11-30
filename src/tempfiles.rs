@@ -8,8 +8,11 @@
 
 use std::path::Path;
 
-/// Prefix of the files `check` creates (`/tmp/inkling_ikv_test_<pid>_<tag>.ikv`).
-pub(crate) const CHECK_PREFIX: &str = "inkling_ikv_test_";
+/// Prefix of the files `check` creates (`/tmp/lethe_test_<pid>_<tag>.ikv`).
+pub(crate) const CHECK_PREFIX: &str = "lethe_test_";
+/// Prefix `check` used before the rename (`/tmp/inkling_ikv_test_<pid>_<tag>.ikv`). Nothing creates these any more; the
+/// sweep still removes the ones a crashed run of an older build left behind.
+pub(crate) const LEGACY_CHECK_PREFIX: &str = "inkling_ikv_test_";
 /// Prefix of the files `task-bench` creates (`/tmp/inkling_tb_<pid>_<tag>.ikv`).
 pub(crate) const TASK_BENCH_PREFIX: &str = "inkling_tb_";
 
@@ -98,12 +101,12 @@ mod tests {
 
     #[test]
     fn embedded_pid_parses_only_the_exact_shape() {
-        assert_eq!(embedded_pid("inkling_ikv_test_123_rt1_fp16.ikv", CHECK_PREFIX), Some(123));
-        assert_eq!(embedded_pid("inkling_ikv_test_123_a_b_f0.ikv", CHECK_PREFIX), Some(123));
-        assert_eq!(embedded_pid("inkling_ikv_test_abc_x.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test__x.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test_123.ikv", CHECK_PREFIX), None);
-        assert_eq!(embedded_pid("inkling_ikv_test_123_x.txt", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123_rt1_fp16.ikv", CHECK_PREFIX), Some(123));
+        assert_eq!(embedded_pid("lethe_test_123_a_b_f0.ikv", CHECK_PREFIX), Some(123));
+        assert_eq!(embedded_pid("lethe_test_abc_x.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test__x.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123.ikv", CHECK_PREFIX), None);
+        assert_eq!(embedded_pid("lethe_test_123_x.txt", CHECK_PREFIX), None);
         assert_eq!(embedded_pid("inkling_tb_123_x.ikv", CHECK_PREFIX), None);
     }
 
@@ -111,12 +114,12 @@ mod tests {
     fn sweep_removes_dead_pid_files_and_keeps_live_and_other_patterns() {
         let d = scratch_dir("mix");
         let me = std::process::id();
-        let dead = d.join(format!("inkling_ikv_test_{DEAD_PID}_rt1_fp16.ikv"));
-        let dead2 = d.join(format!("inkling_ikv_test_{DEAD_PID}_x_f2.ikv"));
-        let live = d.join(format!("inkling_ikv_test_{me}_rt1_fp16.ikv"));
+        let dead = d.join(format!("lethe_test_{DEAD_PID}_rt1_fp16.ikv"));
+        let dead2 = d.join(format!("lethe_test_{DEAD_PID}_x_f2.ikv"));
+        let live = d.join(format!("lethe_test_{me}_rt1_fp16.ikv"));
         let other_pattern = d.join(format!("inkling_tb_{DEAD_PID}_x.ikv"));
-        let other_ext = d.join(format!("inkling_ikv_test_{DEAD_PID}_x.txt"));
-        let no_pid = d.join("inkling_ikv_test_notapid_x.ikv");
+        let other_ext = d.join(format!("lethe_test_{DEAD_PID}_x.txt"));
+        let no_pid = d.join("lethe_test_notapid_x.ikv");
         let unrelated = d.join(format!("user_{DEAD_PID}_x.ikv"));
         for (p, n) in [
             (&dead, 100usize),
@@ -129,7 +132,7 @@ mod tests {
         ] {
             std::fs::write(p, vec![0u8; n]).unwrap();
         }
-        let dir_named_like = d.join(format!("inkling_ikv_test_{DEAD_PID}_dir.ikv"));
+        let dir_named_like = d.join(format!("lethe_test_{DEAD_PID}_dir.ikv"));
         std::fs::create_dir(&dir_named_like).unwrap();
 
         let (n, bytes) = sweep_stale(&d, CHECK_PREFIX);
@@ -149,7 +152,7 @@ mod tests {
         let d = scratch_dir("link");
         let target = d.join("target.bin");
         std::fs::write(&target, b"x").unwrap();
-        let link = d.join(format!("inkling_ikv_test_{DEAD_PID}_l.ikv"));
+        let link = d.join(format!("lethe_test_{DEAD_PID}_l.ikv"));
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert_eq!(sweep_stale(&d, CHECK_PREFIX), (0, 0));
         assert!(std::fs::symlink_metadata(&link).is_ok() && target.exists());
@@ -163,10 +166,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_check_prefix_leftovers_are_still_swept() {
+        let d = scratch_dir("legacy");
+        let old = d.join(format!("inkling_ikv_test_{DEAD_PID}_rt1_fp16.ikv"));
+        let new = d.join(format!("lethe_test_{DEAD_PID}_rt1_fp16.ikv"));
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&new, b"x").unwrap();
+        assert_eq!(sweep_stale(&d, LEGACY_CHECK_PREFIX).0, 1);
+        assert!(!old.exists() && new.exists(), "each prefix sweeps only its own files");
+        assert_eq!(sweep_stale(&d, CHECK_PREFIX).0, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn task_bench_prefix_is_swept_independently() {
         let d = scratch_dir("tb");
         let tb = d.join(format!("inkling_tb_{DEAD_PID}_a_k3v2_f0.ikv"));
-        let chk = d.join(format!("inkling_ikv_test_{DEAD_PID}_x.ikv"));
+        let chk = d.join(format!("lethe_test_{DEAD_PID}_x.ikv"));
         std::fs::write(&tb, b"x").unwrap();
         std::fs::write(&chk, b"x").unwrap();
         assert_eq!(sweep_stale(&d, TASK_BENCH_PREFIX).0, 1);

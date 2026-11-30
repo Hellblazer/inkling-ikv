@@ -1,8 +1,8 @@
-//! Rigorous 25-Task Long-Context Graded Benchmark Suite (`inkling-ikv task-bench`).
+//! Rigorous 25-Task Long-Context Graded Benchmark Suite (`lethe task-bench`).
 //!
 //! Evaluates real task accuracy, TTFT speedup, compression, and sparse-retrieval fidelity
 //! strictly **outside the `1,024`-token sliding window** across 5 balanced categories (5 tasks each):
-//!   1. Single-Hop Code Lookup   (5 tasks on 4 stitched real `inkling-engine/src/` files)
+//!   1. Single-Hop Code Lookup   (5 tasks on 4 stitched real `phlegethon/src/` files)
 //!   2. Multi-Hop Cross-File     (5 tasks combining facts across 2-3 stitched real files)
 //!   3. Code Logic & Invariants  (5 tasks diagnosing real codebase invariants far back)
 //!   4. RULER Variable Tracking  (5 tasks chasing 4-hop pointer chains across 3 stitched files)
@@ -18,14 +18,14 @@ use crate::ikv::{
     fnv1a_bytes, pack_tokens_to_ikv, prefill_chunks, stitch_mounted_ikvs, MountedIkv, OnGpuFailure,
     StitchErr, TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
 };
-use inkling::engine::{Engine, EXT};
-use inkling::metal::CmdBufWait;
-use inkling::kv256k::{
+use phlegethon::engine::{Engine, EXT};
+use phlegethon::metal::CmdBufWait;
+use phlegethon::kv256k::{
     proc_phys_footprint_bytes, DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession,
 };
-use inkling::sampler::Sampler;
-use inkling::session::Session;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::sampler::Sampler;
+use phlegethon::session::Session;
+use phlegethon::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::path::Path;
 use std::time::Instant;
@@ -52,7 +52,7 @@ impl Default for TaskBenchOpts {
             max_new: 320,
             top_k_pages: 0,
             effort: 0.1,
-            json_out: "/tmp/inkling_task_bench_results.json".to_string(),
+            json_out: "/tmp/lethe_task_bench_results.json".to_string(),
             with_kv4: false,
         }
     }
@@ -275,14 +275,14 @@ struct SuiteMetrics {
 }
 
 // =============================================================================
-// Suite A (+ C): 4 Real Unmodified `inkling-engine/src/` Source Files (15 Tasks)
+// Suite A (+ C): 4 Real Unmodified `phlegethon/src/` Source Files (15 Tasks)
 // =============================================================================
 
 fn read_real_engine_source(rel: &str) -> Result<String, String> {
     let candidates = [
-        format!("../inkling-engine/src/{rel}"),
-        format!("inkling-engine/src/{rel}"),
-        format!("/Users/eris/Documents/Programming/Projects/inkling-engine/src/{rel}"),
+        format!("../phlegethon/src/{rel}"),
+        format!("phlegethon/src/{rel}"),
+        format!("/Users/eris/Documents/Programming/Projects/phlegethon/src/{rel}"),
     ];
     for c in &candidates {
         if Path::new(c).is_file() {
@@ -290,7 +290,7 @@ fn read_real_engine_source(rel: &str) -> Result<String, String> {
         }
     }
     Err(format!(
-        "could not locate real inkling-engine source file '{rel}' (tried {:?})",
+        "could not locate real phlegethon source file '{rel}' (tried {:?})",
         candidates
     ))
 }
@@ -1712,7 +1712,7 @@ fn render_json_report(
 
     j.push_str("{\n");
     j.push_str(&format!(
-        "  \"benchmark\": \"inkling-ikv-25-task-long-context\",\n\
+        "  \"benchmark\": \"lethe-25-task-long-context\",\n\
          \x20 \"complete\": {complete},\n\
          \x20 \"swa_window_tokens\": {EXT},\n\
          \x20 \"effort\": {:.2},\n\
@@ -1904,7 +1904,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
     );
     println!("==========================================================================================================");
 
-    // Build Suite A (4 real unmodified inkling-engine source files) & Suite B (3 RULER multi-file logs)
+    // Build Suite A (4 real unmodified phlegethon source files) & Suite B (3 RULER multi-file logs)
     let suite_a_files = match build_suite_a_files(tk) {
         Ok(f) => f,
         Err(e) => {
@@ -1920,7 +1920,7 @@ pub fn run_task_bench(eng: &Engine, tk: &Tokenizer, opts: &TaskBenchOpts) {
         eng,
         tk,
         "A+C (Real Codebase)",
-        "Rust source files from inkling-engine",
+        "Rust source files from phlegethon",
         &suite_a_files,
         SUITE_A_TASKS,
         opts,

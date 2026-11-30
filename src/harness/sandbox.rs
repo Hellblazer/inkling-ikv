@@ -1,4 +1,4 @@
-//! OS-level macOS Seatbelt (`/usr/bin/sandbox-exec`) command sandboxing for the `inkling-ikv`
+//! OS-level macOS Seatbelt (`/usr/bin/sandbox-exec`) command sandboxing for the `lethe`
 //! coding-agent harness.
 //!
 //! Enforces kernel-level containment for `run_command`:

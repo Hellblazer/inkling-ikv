@@ -1,4 +1,4 @@
-//! Strict canonical-path permission policy for the `inkling-ikv` coding-agent harness.
+//! Strict canonical-path permission policy for the `lethe` coding-agent harness.
 //!
 //! Policy contract:
 //! - `edit_file` / `write_file` strictly inside canonical `workdir` AND outside `.git/` and

@@ -3,22 +3,22 @@ mod ikv;
 mod task_bench;
 mod tempfiles;
 
-use inkling::engine::Engine;
-use inkling::tokenizer::Tokenizer;
+use phlegethon::engine::Engine;
+use phlegethon::tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str =
     "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 
-const USAGE: &str = "inkling-ikv - pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini
+const USAGE: &str = "lethe - pre-compiled .ikv KV-cache cartridges & instant multi-file stitching for Inkling 2 Mini
 
 usage:
-  inkling-ikv pack -i <file_or_dir> -o <out.ikv> [--kv-bits 3|4|16] [-m MODEL] [-c CTX]
-  inkling-ikv read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
-  inkling-ikv inspect <file.ikv> [more.ikv...]
-  inkling-ikv check [-n 32] [-m MODEL] [-c 8192]
-  inkling-ikv task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
-  inkling-ikv tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 0] [--kv-bits 3|4|16] [--pool-bits 3|4] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
-  inkling-ikv harness [same options as tui]
+  lethe pack -i <file_or_dir> -o <out.ikv> [--kv-bits 3|4|16] [-m MODEL] [-c CTX]
+  lethe read --ikv <a.ikv,b.ikv,...> -p <question> [--system TEXT] [--seam 0] [-n 512] [--temp 0] [-m MODEL] [-c CTX]
+  lethe inspect <file.ikv> [more.ikv...]
+  lethe check [-n 32] [-m MODEL] [-c 8192]
+  lethe task-bench [-n 256] [--top-k 0] [--effort 0.0] [--json PATH] [--with-kv4] [-m MODEL] [-c 36864]
+  lethe tui [--dir PATH] [--shadow PATH] [--sparse|--dense] [--top-k 0] [--kv-bits 3|4|16] [--pool-bits 3|4] [--effort 0.1] [--temp 1.0] [--notools] [--no-ikv] [--no-slice-ikv] [--sandbox|--no-sandbox] [--strict-edits-only] [--no-shadow] [--plain] [-m MODEL] [-c 262144] [-n 8192]
+  lethe harness [same options as tui]
 
 commands:
   pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
@@ -57,7 +57,7 @@ options:
   --dense                use legacy Dense FP16 KV backend in tui (32K default ctx)
   --top-k N              Kv256k-Sparse top-K retrieved far pages (task-bench: 0 = auto ~12.5%; tui: 0 = auto [128@64-tok / 64@128-tok])
   --effort F             thinking effort level (task-bench: 0.0; tui/harness: 0.1)
-  --json PATH            JSON report path for task-bench (default /tmp/inkling_task_bench_results.json)
+  --json PATH            JSON report path for task-bench (default /tmp/lethe_task_bench_results.json)
   --with-kv4             also evaluate WHT-KV4 .ikv mode in task-bench
   -m, --model PATH       GGUF model file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -c, --ctx N            context length (default 16384; check: 8192; tui: 262144 sparse / 32768 dense; task-bench: 36864)
@@ -108,7 +108,7 @@ fn parse() -> (String, Opts) {
         std::process::exit(0);
     }
     if matches!(cmd.as_str(), "-V" | "--version") {
-        println!("inkling-ikv {}", env!("CARGO_PKG_VERSION"));
+        println!("lethe {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
 
@@ -134,7 +134,7 @@ fn parse() -> (String, Opts) {
         top_k: 0,
         effort: 0.0,
         effort_set: false,
-        json_out: "/tmp/inkling_task_bench_results.json".to_string(),
+        json_out: "/tmp/lethe_task_bench_results.json".to_string(),
         with_kv4: false,
         dir: ".".to_string(),
         shadow_dir: None,
@@ -162,7 +162,7 @@ fn parse() -> (String, Opts) {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("inkling-ikv {}", env!("CARGO_PKG_VERSION"));
+                println!("lethe {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-m" | "--model" => o.model = val(&a),

@@ -1,6 +1,6 @@
 # Research Notes: Linkable Zero-RoPE KV Cartridges & the `-O1 / -O2 / -O3` Memory Compiler Stack
 
-This document captures the research positioning, architectural insights, honest trade-offs, and next-stage ideas emerging from the `inkling-engine` / `inkling-ikv` work on Apple Silicon (M5 Pro, 48 GiB).
+This document captures the research positioning, architectural insights, honest trade-offs, and next-stage ideas emerging from the `phlegethon` / `lethe` work on Apple Silicon (M5 Pro, 48 GiB).
 
 ---
 
@@ -112,7 +112,7 @@ You can mount a **`-O3` distilled 500K-token `stdlib.ikv` (occupying only 2,048 
 - **`Kv256k-Sparse` (`WHT-K3V2` + `DC_mean` + `WHT-2bit-sketch` + `Tiered-SWA`, pruning 87.8–90.8% of far pages) hit a perfect `25/25 (100%)` with CoT — proving `WHT-K3V2` + dynamic sparse paging is 100% lossless on hard multi-hop & 4-hop reasoning.** Each CoT hop refreshes the `1.6 ms` index-card scan to pull the next page in the chain.
 - **Blind `IKV-K3V2 (seam=0)` hit `14/15 (93.3%)` on the 34.4K 5-file real codebase at `29.7×` TTFT (`41.1×` prefill, `5.86×` disk)** — and cleanly exposed the exact boundary where blind standalone packing breaks (`2/10` on 3 homogenous synthetic logs where the model explicitly reported *"The other two cluster log files were not included"*). Next fix to test: a lightweight cross-file manifest prefix or selective 2–5% TokenDance check-layer refresh when mounting homogenous logs.
 
-### Extreme-Context 1M & 10M Needle Stress Test (`inkling needle-10m`)
+### Extreme-Context 1M & 10M Needle Stress Test (`phlegethon needle-10m`)
 Tested live on M5 Pro (48 GiB) with `32` unique real 4K source chunks (`131K` unique tok) tiled across **physically distinct `KvPageWht2` DRAM slots** (`208 MiB` @ 1M, `2.08 GiB` @ 10M), ring-exact `pos` alignment (`k*2304 + 1024`), single-needle NIAH planted once at 10%, 50%, 90% depth (`effort=0`, `Top-K=64`):
 - **`1,049,344` tokens (`1M`, `8,190` far pages, `0.78%` active, `3.37 GiB` RAM vs `32 GiB` FP16):**
   - **`cent=OFF`: `3/3 (100%)` EXACT VERBATIM** across 10% (`942K` back), 50% (`523K` back), and 90% (`104K` back) at **`19.7–19.8 tok/s`** (rank `#1`, `#1`, `#17`).
@@ -129,9 +129,9 @@ Tested live on M5 Pro (48 GiB) with `32` unique real 4K source chunks (`131K` un
 1. **Multi-model validation matrix:** Replicate `task-bench` (`FP16 Raw` vs `IKV-K3V2 seam=0` vs `seam=16` vs `BOS-stripped`) on **SmolLM3-3B**, **Llama 4 Scout / Command A**, **Gemma 3** (SWA+RoPE control), and **Qwen3** (RoPE-everywhere control).
 2. **Public long-context benchmarks:** Run RULER (up to 128K–256K), LongBench v2, and RepoQA/SWE-file-QA scaling across **2, 5, 10, 25, 50 stitched files**.
 3. **Head-to-head baselines:** Direct apples-to-apples latency + accuracy comparison against **CacheBlend**, **EPIC**, **Quest**, and **ShadowKV** on the same model/hardware.
-4. **Prototype `-O2` (`ikv link`):** Implement cross-file Zero-RoPE cosine clustering + `+ ln(count)` merging in `inkling-ikv` and measure real token reduction vs. 25-task accuracy (plus RoPE negative control).
+4. **Prototype `-O2` (`ikv link`):** Implement cross-file Zero-RoPE cosine clustering + `+ ln(count)` merging in `lethe` and measure real token reduction vs. 25-task accuracy (plus RoPE negative control).
 5. **Formal ablations:** Analyze *why* `seam = 0` beats `seam = 16` across layer depths and how offline BOS-sink stripping affects attention entropy as file count scales.
-6. **(Stretch) Prototype `-O3` (`ikv distill`):** Run a small Apple MLX self-study distillation test exporting a `2,048`-slot synthetic `.ikv` cartridge and mounting it live alongside `-O1` files inside `inkling-ikv`.
+6. **(Stretch) Prototype `-O3` (`ikv distill`):** Run a small Apple MLX self-study distillation test exporting a `2,048`-slot synthetic `.ikv` cartridge and mounting it live alongside `-O1` files inside `lethe`.
 
 ---
 

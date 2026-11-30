@@ -1,4 +1,4 @@
-//! Interactive coding-agent TUI harness for `inkling-ikv` (`inkling-ikv tui` / `harness`).
+//! Interactive coding-agent TUI harness for `lethe` (`lethe tui` / `harness`).
 //!
 //! Combines:
 //! - Strict canonical-path permission policy (`permissions.rs`)
@@ -27,7 +27,7 @@ use crate::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// Inkling 2 Mini's official preferred sampling defaults (matching `inkling-engine`).
+/// Inkling 2 Mini's official preferred sampling defaults (matching `phlegethon`).
 pub const INKLING_DEFAULT_TEMP: f32 = 1.0;
 pub const INKLING_DEFAULT_TOP_P: f32 = 0.95;
 pub const INKLING_DEFAULT_TOP_K: usize = 64;
