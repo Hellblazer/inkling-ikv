@@ -2790,22 +2790,58 @@ mod tests {
         assert!(t.contains("src/a.rs") && t.contains("disk full"), "{t}");
     }
 
-    /// `App` owns a live `WorkerHandle`, so the handler cannot be driven from a unit test; check its source instead.
+    fn temp_app(tag: &str) -> (AgentApp, mpsc::Sender<WorkerEvent>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("inkling_tui_unit_{}_{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shadow_dir = dir.join(".shadow-ikv");
+        std::fs::create_dir_all(&shadow_dir).expect("create workdir");
+        let policy = PermissionPolicy::new(&dir, &shadow_dir, false).expect("policy");
+        let store = ShadowStore::open(std::fs::canonicalize(&dir).expect("canonicalize"), shadow_dir).expect("store");
+        let (worker, evt_tx, _cmd_rx) = WorkerHandle::detached();
+        let app = AgentApp::new(
+            "w".into(),
+            "m".into(),
+            "DENSE".into(),
+            0.1,
+            1.0,
+            0.95,
+            4096,
+            false,
+            false,
+            policy,
+            Arc::new(Mutex::new(store)),
+            worker,
+            false,
+        );
+        (app, evt_tx, dir)
+    }
+
     /// A `PackError` is a background event: it must only add a transcript line, never touch the turn state that the
     /// `Error` arm resets (`generating`, live output) or the queues and modal that gate the next message.
     #[test]
     fn pack_error_leaves_the_turn_state_alone() {
-        let src = include_str!("tui.rs");
-        let src = &src[..src.find("#[cfg(test)]").expect("test module")];
-        let start = src.find("WorkerEvent::PackError {").expect("PackError arm");
-        let rest = &src[start..];
-        let arm = &rest[..rest.find("\n                }\n").expect("end of arm")];
-        assert!(arm.contains("self.push_line(LineStyle::Error, pack_error_text("), "{arm}");
-        for forbidden in ["generating", "live_text", "live_thinking", "pending_tools", "pending_modal", "batch_results"] {
-            assert!(!arm.contains(forbidden), "PackError arm touches {forbidden}: {arm}");
-        }
-        // and the turn-error arm is unchanged: it still ends the turn
-        let err = &src[src.find("WorkerEvent::Error(err) => {").expect("Error arm")..start];
-        assert!(err.contains("self.generating = false;"), "{err}");
+        let (mut app, tx, dir) = temp_app("packerr");
+        app.generating = true;
+        app.live_text = "partial".to_string();
+        app.live_thinking = "hmm".to_string();
+        app.batch_results.push(ToolResultItem::Text { tool: "t".into(), target: String::new(), body: "b".into() });
+        let lines = app.transcript.len();
+
+        tx.send(WorkerEvent::PackError { file: "src/a.rs".into(), msg: "disk full".into() }).unwrap();
+        assert!(app.drain_worker_events());
+
+        assert!(app.generating && app.pending_modal.is_none() && app.pending_tools.is_empty());
+        assert_eq!((app.live_text.as_str(), app.live_thinking.as_str()), ("partial", "hmm"));
+        assert_eq!(app.batch_results.len(), 1);
+        assert_eq!(app.transcript.len(), lines + 1);
+        let last = app.transcript.last().unwrap();
+        assert!(matches!(last.style, LineStyle::Error), "{last:?}");
+        assert!(last.text.contains("src/a.rs") && last.text.contains("disk full"), "{last:?}");
+
+        // the turn-error event, by contrast, ends the turn
+        tx.send(WorkerEvent::Error("boom".into())).unwrap();
+        app.drain_worker_events();
+        assert!(!app.generating && app.live_text.is_empty() && app.live_thinking.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
