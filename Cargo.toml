@@ -10,6 +10,10 @@ inkling = { path = "../inkling-engine" }
 libc = "0.2"
 objc2-metal = "0.3"
 
+[dev-dependencies]
+# failure injection for the model-backed tests (`inkling::metal::inject`); not built into the binary
+inkling = { path = "../inkling-engine", features = ["test-inject"] }
+
 [lints.clippy]
 # clippy.toml lists the calls; a use outside the command-line batch code is an error, not a warning
 disallowed_methods = "deny"

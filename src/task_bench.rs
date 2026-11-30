@@ -1271,7 +1271,7 @@ fn run_suite(
     // MODE 3: 256K Tiered Sparse Engine (`Kv256kPool`, while `eng` still holds exact FP16 KV!)
     // -------------------------------------------------------------------------
     let mut sparse_runs: Vec<Option<ModeRun>> = vec![None; tasks.len()];
-    if eng.hgemm {
+    if eng.quad_hgemm() {
         println!(
             "\n  [Mode 3: Kv256k-Sparse] WHT-K3V2 + DC_mean + WHT-2bit-sketch + Tiered-SWA (Top-K={sparse_top_k}/{n_far_pages} pages, {:.1}% active):",
             100.0 * sparse_top_k as f64 / n_far_pages.max(1) as f64

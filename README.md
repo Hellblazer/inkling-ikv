@@ -31,7 +31,13 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4, Rust 1.95.0 (`rust-toolchain.toml` pins it), and a sibling checkout of `Hellblazer/erisinky` at `../inkling-engine`. The upstream `Eriskii/erisinky` does not build this crate: the TUI worker and the `.ikv` stitch helpers call the Result-returning waits (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`) that the fork added. The oldest fork commit that has all of them is `a411027`; a checkout at or after it works, and the fork's `main` is what this crate is tested against.
+Requires macOS on Apple Silicon with Metal 4, Rust 1.95.0 (`rust-toolchain.toml` pins it), and a sibling checkout of `Hellblazer/erisinky` at `../inkling-engine`. The upstream `Eriskii/erisinky` does not build this crate: the TUI worker and the `.ikv` stitch helpers call the Result-returning waits (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`) that the fork added. The oldest fork commit this crate builds against is `a10052b` (`Sampler::sample` returns an `Option`, `Engine::hgemm()` and `quad_hgemm()` are methods, and the dev-dependency turns on its `test-inject` feature); use the fork's `main`.
+
+The failure-injection tests load the model and are `#[ignore]`d. Run them one at a time with the GGUF path in `INKLING_GGUF`. The `m5_` ones need the sparse backend (the M5 fp16 tensor path), so skip them on an M1 to M4:
+
+```sh
+INKLING_GGUF=<path>/Inkling-2-Mini-Q4_K_M.gguf cargo +1.95.0 test --release --locked -- --ignored --test-threads=1 --skip m5_ engine_failure_tests
+```
 
 ```sh
 git clone https://github.com/Hellblazer/erisinky ../inkling-engine
