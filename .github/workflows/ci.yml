@@ -30,10 +30,10 @@ env:
 jobs:
   check:
     name: build, test, clippy
-    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner). Hosted macos-15 when the repo variable
-    # LETHE_CI_POOL is `off`, and for anything that is not a same-repo PR or a manual run (a fork PR never
-    # reaches owned hardware).
-    runs-on: ${{ vars.LETHE_CI_POOL != 'off' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'lab-mac-m' || 'macos-15' }}
+    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner), only when the repo variable LETHE_CI_POOL is not
+    # `off` and the event is a manual run or a PR whose head repo is this repo. Everything else, a fork PR
+    # included, runs on hosted macos-15 and never reaches owned hardware.
+    runs-on: ${{ vars.LETHE_CI_POOL != 'off' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lab-mac-m' || 'macos-15' }}
     timeout-minutes: 30
     defaults:
       run:
@@ -102,7 +102,7 @@ jobs:
           log="$RUNNER_TEMP/test.log"
           cargo +"$RUST_TOOLCHAIN" test --release --locked 2>&1 | tee "$log"
           passed_in() {
-            awk -v pat="$1" '/^ +Running /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
+            awk -v pat="$1" '/^ +(Running|Doc-tests) /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
           }
           unit=$(passed_in "unittests src/main.rs")
           msg=$(passed_in "tests/no_raw_msg_send.rs")
@@ -122,7 +122,8 @@ jobs:
           MSG: ${{ steps.test.outputs.msg }}
           RUNS_ON: ${{ runner.environment }}
         run: |
-          st() { case "$1" in "") echo "not reached" ;; *) echo "$1" ;; esac; }
+          # A step that never ran has no conclusion; one skipped behind a failed step reads `skipped`.
+          st() { case "$1" in ""|skipped) echo "not reached" ;; *) echo "$1" ;; esac; }
           {
             echo "### lethe CI (${RUNS_ON})"
             echo "- build --release: $(st "$S_BUILD")"
