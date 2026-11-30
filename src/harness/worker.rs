@@ -1166,8 +1166,54 @@ impl StreamDecoder {
     }
 }
 
-/// What a sampled step reports when its whole logits row was NaN, which only a GPU fault produces.
-const NO_LOGITS: &str = "sampler: every logit was NaN";
+/// Draw a token from a logits row read on the CPU. A NaN anywhere in the row is a GPU fault (the engine's own
+/// `Sampler::sample_or_abort` treats it so), not a row to sample around: the error names how many there were, and the worker
+/// latches instead of aborting, which would skip the terminal restore. The GPU argmax (`PrefillFirst::Greedy`, the greedy
+/// steps) is not checked, as in the engine.
+fn draw(sampler: &mut Sampler, row: &[f32]) -> Result<u32, String> {
+    #[cfg(test)]
+    let row = &*nan_hook::apply(row);
+    let nan = row.iter().filter(|x| x.is_nan()).count();
+    if nan > 0 {
+        return Err(format!("sampler: {nan} of {} logits were NaN", row.len()));
+    }
+    sampler.sample(row).ok_or_else(|| "sampler: no logits to draw from".to_string())
+}
+
+/// Test hook for `draw`: `arm(n, all)` turns the n-th next row into one that is NaN in one place (or everywhere, `all`).
+#[cfg(test)]
+mod nan_hook {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    static ALL: AtomicBool = AtomicBool::new(false);
+
+    pub fn arm(n: usize, all: bool) {
+        ALL.store(all, Ordering::SeqCst);
+        NTH.store(n, Ordering::SeqCst);
+    }
+
+    pub fn pending() -> bool {
+        NTH.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn apply(row: &[f32]) -> Cow<'_, [f32]> {
+        let hit = NTH
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| (k > 0).then(|| k - 1))
+            .is_ok_and(|prev| prev == 1);
+        if !hit || row.is_empty() {
+            return Cow::Borrowed(row);
+        }
+        let mut v = row.to_vec();
+        if ALL.load(Ordering::SeqCst) {
+            v.fill(f32::NAN);
+        } else {
+            v[0] = f32::NAN;
+        }
+        Cow::Owned(v)
+    }
+}
 
 /// A GPU failure ended generation: latch the session and say so, with the Metal text. Nothing further is decoded, and no
 /// `TurnComplete` is sent, so the TUI reports the error and clears its live output through the `Error` event like any other
@@ -1236,19 +1282,22 @@ fn fg_generate(
     }
     let t0 = Instant::now();
     let first_tok = match first {
-        PrefillFirst::Greedy(t) => Some(t),
-        PrefillFirst::Logits(lg) => sampler.sample(&lg),
+        PrefillFirst::Greedy(t) => Ok(t),
+        PrefillFirst::Logits(lg) => draw(&mut sampler, &lg),
         PrefillFirst::DenseEngine(g) => {
             if sampler.greedy() {
-                Some(g)
+                Ok(g)
             } else {
-                sampler.sample(eng.logits())
+                draw(&mut sampler, eng.logits())
             }
         }
     };
-    let Some(mut tok) = first_tok else {
-        fail_generation(fg, evt_tx, 0, NO_LOGITS);
-        return;
+    let mut tok = match first_tok {
+        Ok(t) => t,
+        Err(e) => {
+            fail_generation(fg, evt_tx, 0, &e);
+            return;
+        }
     };
     let mut n = 1usize;
     let mut cancelled = cancel_gen.load(Ordering::Acquire);
@@ -1281,7 +1330,7 @@ fn fg_generate(
                 sb.sess.next_tok = tok;
                 sb.pool
                     .step_single_logits_checked(&mut sb.sess)
-                    .and_then(|lg| sampler.sample(&lg).ok_or_else(|| NO_LOGITS.to_string()))
+                    .and_then(|lg| draw(&mut sampler, &lg))
             };
             match next_res {
                 Ok(next_tok) => {
@@ -1375,11 +1424,13 @@ fn fg_generate(
                 return;
             }
             fg.pos += 1;
-            let Some(next) = sampler.sample(eng.logits()) else {
-                fail_generation(fg, evt_tx, n, NO_LOGITS);
-                return;
+            tok = match draw(&mut sampler, eng.logits()) {
+                Ok(t) => t,
+                Err(e) => {
+                    fail_generation(fg, evt_tx, n, &e);
+                    return;
+                }
             };
-            tok = next;
             n += 1;
             cancelled = cancel_gen.load(Ordering::Acquire);
             if tok != eos && !cancelled {
@@ -2711,6 +2762,22 @@ mod gpu_failure_tests {
         assert_eq!(drain_foreground(&mut fg, &mut pending, &cmd_rx, &evt_tx, |_, _| Flow::Next), Some(true));
     }
 
+    fn sampler() -> Sampler {
+        Sampler::new(1.0, 8, 1.0, 0.0, 7)
+    }
+
+    /// A NaN anywhere in a CPU logits row is a GPU fault, counted in the text; a clean row draws a token.
+    #[test]
+    fn draw_refuses_a_row_with_any_nan_and_counts_them() {
+        let mut sm = sampler();
+        let tok = draw(&mut sm, &[0.0, 1.0, 2.0, 3.0]).expect("a clean row draws");
+        assert!(tok < 4);
+        assert_eq!(draw(&mut sm, &[f32::NAN; 4]).unwrap_err(), "sampler: 4 of 4 logits were NaN");
+        assert_eq!(draw(&mut sm, &[0.0, f32::NAN, 2.0, f32::NAN]).unwrap_err(), "sampler: 2 of 4 logits were NaN");
+        assert_eq!(draw(&mut sm, &[5.0, 1.0, 2.0, f32::NAN]).unwrap_err(), "sampler: 1 of 4 logits were NaN");
+        assert!(draw(&mut sm, &[]).is_err(), "an empty row has nothing to draw");
+    }
+
     #[test]
     fn error_class_groups_by_kind_not_by_file_and_keeps_metal_causes_apart() {
         // the same failure on two files: one class
@@ -2963,6 +3030,34 @@ mod engine_failure_tests {
             assert_eq!((completes(&evs), errors(&evs).len()), (1, 0), "{label}: {evs:?}");
             clear_session(&mut fg, &eng, sparse.as_mut());
 
+            // a NaN in a CPU logits row (sampled decoding only; the GPU argmax is not checked): one Error with the count, no
+            // TurnComplete, the session latched, for the first token and for a later step, whole row or one logit
+            if temp > 0.0 {
+                let all_nan = PrefillFirst::Logits(vec![f32::NAN; eng.n_vocab]);
+                let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn starts");
+                drop((first, drain(&rx)));
+                fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, all_nan, 0.0, &cancel, &tx);
+                let evs = drain(&rx);
+                assert!(errors(&evs).len() == 1 && completes(&evs) == 0 && fg.needs_clear.is_some(), "{label} nan row: {evs:?}");
+                assert!(errors(&evs)[0].contains(&format!("{0} of {0} logits were NaN", eng.n_vocab)), "{label}: {evs:?}");
+                clear_session(&mut fg, &eng, sparse.as_mut());
+                for (n, whole_row, after) in [(1usize, true, 0usize), (1, false, 0), (2, true, 1), (2, false, 1)] {
+                    let what = format!("{label} draw {n} whole_row={whole_row}");
+                    let first = start_turn(&eng, &tk, &cfg, &mut sparse, &mut fg).expect("turn starts");
+                    drain(&rx);
+                    nan_hook::arm(n, whole_row);
+                    fg_generate(&eng, sparse.as_mut(), &tk, &cfg, &mut fg, first, 0.0, &cancel, &tx);
+                    assert!(!nan_hook::pending(), "{what}: the poisoned draw was never reached");
+                    let evs = drain(&rx);
+                    let errs = errors(&evs);
+                    assert_eq!((errs.len(), completes(&evs)), (1, 0), "{what}: {evs:?}");
+                    assert!(errs[0].contains("NaN") && errs[0].contains(&format!("after {after} token(s)")), "{what}: {}", errs[0]);
+                    assert!(fg.needs_clear.is_some(), "{what}");
+                    clear_session(&mut fg, &eng, sparse.as_mut());
+                }
+                nan_hook::arm(0, false);
+            }
+
             // the system prompt and the user prefill fail on their k-th wait (or make fewer waits and succeed): when they
             // fail they return the latched text and leave the session refused until `/clear`
             for k in 1..=2usize {
@@ -3041,7 +3136,7 @@ mod engine_failure_tests {
         fn until(&self, done: impl Fn(&WorkerEvent) -> bool) -> Vec<WorkerEvent> {
             let mut v = Vec::new();
             loop {
-                let e = self.h().evt_rx.recv_timeout(Duration::from_secs(300)).expect("no worker event in 300 s");
+                let e = self.h().evt_rx.recv_timeout(Duration::from_secs(60)).expect("no worker event in 60 s");
                 let d = done(&e);
                 v.push(e);
                 if d {
