@@ -1,0 +1,3 @@
+check	check	1	134	18	1.59	2026-12-01T09:46:41Z	-	/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf
+check	check	2	134	17	1.64	2026-12-01T09:46:59Z	-	/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf
+check	check	3	134	17	2.17	2026-12-01T09:47:16Z	-	/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf

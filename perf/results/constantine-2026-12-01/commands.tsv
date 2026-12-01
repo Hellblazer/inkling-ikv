@@ -1,0 +1,1 @@
+check	/Volumes/SanHell/git/lethe-perfbuild/target/release/lethe check -n 32 -c 8192 -m /Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf

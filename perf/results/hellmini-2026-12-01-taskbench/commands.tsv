@@ -1,0 +1,1 @@
+task-bench	/Users/hhildebrand/perf-run/lethe/target/release/lethe task-bench --effort 0.1 -n 1024 -c 49152 --with-kv4 --json /Users/hhildebrand/perf-run/lethe/perf/results-taskbench/hellmini-2026-12-01/task-bench.r1.json -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf

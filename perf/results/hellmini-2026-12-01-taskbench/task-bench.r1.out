@@ -1,0 +1,15 @@
+==========================================================================================================
+  INKLING-2-MINI 25-TASK LONG-CONTEXT GRADED BENCHMARK SUITE (STRICTLY OUTSIDE 1,024-TOK SWA WINDOW)
+  Modes: FP16 Raw Prefill | IKV-K3V2 Multi-File Blind Stitch (seam=0) | Kv256k-Sparse (WHT-K3V2+DC+WHT2-sk+TierSWA) | IKV-KV4 (seam=0)
+  Decode: greedy (temp=0.0) | effort=0.1 | max_new=1024 | ctx=49152 | JSON -> /Users/hhildebrand/perf-run/lethe/perf/results-taskbench/hellmini-2026-12-01/task-bench.r1.json
+==========================================================================================================
+
+==========================================================================================================
+  SUITE A+C (Real Codebase): 5 files | 46161 file tok + 62 sys tok = 46223 base tok | 15 tasks (all evidence > 1024 tok!)
+    File 1: gguf.rs                        2717 tok  (offset 62..2779, dist from end 43444..46161 tok)
+    File 2: metal.rs                      12522 tok  (offset 2779..15301, dist from end 30922..43444 tok)
+    File 3: session.rs                     3590 tok  (offset 15301..18891, dist from end 27332..30922 tok)
+    File 4: persona.rs                    23472 tok  (offset 18891..42363, dist from end 3860..27332 tok)
+    File 5: tokenizer.rs                   3860 tok  (offset 42363..46223, dist from end 0..3860 tok)
+    Kv256k-Sparse budget: Top-K = 48 / 706 far pages (6.8% active, 93.2% pruned to WHT-4bit centroids)
+==========================================================================================================

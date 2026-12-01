@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "repo": "lethe",
+  "script_sha256": "8d5ce3f4eca07f45ffae514a3e8133520248badbaf190e3f530e789f38cc9c50",
+  "reps": 1,
+  "only": [
+    "task-bench"
+  ],
+  "host": {
+    "name": "hellmini",
+    "hw_model": "Mac17,16",
+    "chip": "Apple M5 Pro",
+    "gpu_cores": 16,
+    "cpu_cores_performance": 5,
+    "cpu_cores_efficiency": 10,
+    "memory_bytes": 25769803776,
+    "macos": "27.0.1",
+    "macos_build": "26A434"
+  },
+  "iogpu_wired_limit_mb": "0",
+  "raised_wired_limit_allowed": false,
+  "repo_git": {
+    "path": "/Users/hhildebrand/perf-run/lethe",
+    "commit": "3b2802c16ed8755f29d0bea38119fa6d9a213b51",
+    "toplevel": "/Users/hhildebrand/perf-run/lethe",
+    "branch": "HEAD",
+    "dirty": false,
+    "dirty_paths": 0
+  },
+  "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "python_version": "3.12.14",
+  "env_removed_from_runs": [],
+  "phlegethon_checkout_git": {
+    "path": "/Users/hhildebrand/perf-run/phlegethon",
+    "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+    "toplevel": "/Users/hhildebrand/perf-run/phlegethon",
+    "branch": "HEAD",
+    "dirty": false,
+    "dirty_paths": 0
+  },
+  "phlegethon_commit_pinned_by_release_workflow": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+  "binary": {
+    "path": "/Users/hhildebrand/perf-run/lethe/target/release/lethe",
+    "sha256": "8dcf1166fee4364b69aca2661c999beb4996127148395a9b8ca49a9645d62501",
+    "size_bytes": 2305176,
+    "built_from_git": {
+      "path": "/Users/hhildebrand/perf-run/lethe",
+      "commit": "3b2802c16ed8755f29d0bea38119fa6d9a213b51",
+      "toplevel": "/Users/hhildebrand/perf-run/lethe",
+      "branch": "HEAD",
+      "dirty": false,
+      "dirty_paths": 0
+    },
+    "built_against_phlegethon_git": {
+      "path": "/Users/hhildebrand/perf-run/phlegethon",
+      "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+      "toplevel": "/Users/hhildebrand/perf-run/phlegethon",
+      "branch": "HEAD",
+      "dirty": false,
+      "dirty_paths": 0
+    }
+  },
+  "gguf": {
+    "path": "/Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+    "size_bytes": 17478094048,
+    "sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_from_cache": true,
+    "expected_sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_matches_expected": true
+  },
+  "started_utc": "2026-12-01T09:49:18Z",
+  "power_start": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -CP1500PFCLCDa (id=44236800)\t100%; AC attached; not charging present: true"
+  },
+  "load_average_start": [
+    1.31,
+    1.98,
+    2.04
+  ],
+  "finished_utc": "2026-12-01T09:49:19Z",
+  "power_end": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -CP1500PFCLCDa (id=44236800)\t100%; AC attached; not charging present: true"
+  },
+  "load_average_end": [
+    1.31,
+    1.98,
+    2.04
+  ],
+  "interrupted": false,
+  "iogpu_wired_limit_mb_end": "0",
+  "wired_limit_changed_during_run": false
+}

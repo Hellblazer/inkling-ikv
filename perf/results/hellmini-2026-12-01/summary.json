@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "repo": "lethe",
+  "run_dir": "hellmini-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "not-ok",
+  "measurements": {
+    "check": {
+      "parser": "check",
+      "command": "/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "oom",
+      "runs_ok": 0,
+      "runs_total": 3,
+      "metrics": {},
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T09:46:41Z",
+          "wall_s": 18,
+          "load_1m_at_start": 1.59,
+          "exit_code": 134,
+          "stdout": "check.r1.out",
+          "stderr": "check.r1.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 18.26 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T09:46:59Z",
+          "wall_s": 17,
+          "load_1m_at_start": 1.64,
+          "exit_code": 134,
+          "stdout": "check.r2.out",
+          "stderr": "check.r2.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 18.26 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T09:47:16Z",
+          "wall_s": 17,
+          "load_1m_at_start": 2.17,
+          "exit_code": 134,
+          "stdout": "check.r3.out",
+          "stderr": "check.r3.err",
+          "status": "oom",
+          "error": "[phlegethon] WARNING: GPU allocation 18.26 GiB exceeds the working set 17.76 GiB (recommendedMaxWorkingSetSize) (weights, K/V cache and scratch allocated so far). This is a warning, not a failure: the working set is a hint and many runs complete above it. If output is wrong or the run aborts with a command-buffer error, raise iogpu.wired_limit_mb or reduce context (-c)",
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+check	/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf

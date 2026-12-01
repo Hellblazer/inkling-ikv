@@ -1,0 +1,10 @@
+==========================================================================================
+  INKLING-2-MINI `.ikv` PRE-PROCESSED KV CARTRIDGES & INSTANT MULTI-FILE STITCHING CHECK
+==========================================================================================
+
+[PART 0] 1-File Standalone FP16 Roundtrip Parity Check (must be KL = 0.000000, bit-exact):
+  1-File FP16 roundtrip (1014 tok, 194.3 MiB): mean KL = 0.000000 | worst KL = 0.000000 | max |dlogit| = 0.00e0 | argmax 16/16 | bit-exact 16/16 [PASS]
+
+[PART 1] 3-File Standalone Multi-File Stitching Corpus:
+  sys=37 tok | File1(telemetry_router.rs)=1920 tok | File2(storage_ledger.rs)=1976 tok | File3(kernel_dispatch.rs)=1787 tok | Q=108 tok
+  Total prompt = 5828 tok (files = 5683 tok, decode eval = 32 steps, free-gen = 64 tok)
