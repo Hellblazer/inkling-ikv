@@ -113,7 +113,7 @@ Slash commands: `/help`, `/tokens` (dual token telemetry), `/shadow` (`.shadow-i
 
 ### GPU memory on 24 GB machines
 
-On a 24 GB Apple Silicon machine at the default GPU wired limit, `lethe check` (and other large runs, such as `task-bench` or a long `-c`) can exceed the GPU working set. The run then stops with a Metal out-of-memory error (`Insufficient Memory ... code 8`) instead of producing wrong output. Raise the limit for the run, or reduce `-c`:
+On a 24 GB Apple Silicon machine the GPU can use about 17.8 GiB by default, and the model takes 16.3 GiB. At that limit `lethe check -c 8192` and `task-bench` run out of memory: the run stops with a Metal out-of-memory error (`Insufficient Memory ... code 8`) instead of producing wrong output. Raise the limit to 20 GB for the run and keep the context at 49152 tokens or less. That is what `perf/results/hellmini-2026-12-01-wired20480*` ran on a 24 GB M5 Pro:
 
 ```sh
 sudo sysctl iogpu.wired_limit_mb=20480   # example: 20 GB for the GPU
