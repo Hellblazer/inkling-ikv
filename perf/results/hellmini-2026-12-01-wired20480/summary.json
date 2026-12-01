@@ -1,0 +1,731 @@
+{
+  "schema": 1,
+  "repo": "lethe",
+  "run_dir": "hellmini-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "ok",
+  "measurements": {
+    "check": {
+      "parser": "check",
+      "command": "/Users/hhildebrand/perf-run/lethe/target/release/lethe check -n 32 -c 8192 -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "roundtrip_tokens": {
+          "values": [
+            1014,
+            1014,
+            1014
+          ],
+          "median": 1014,
+          "n": 3
+        },
+        "roundtrip_mean_kl": {
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "median": 0.0,
+          "n": 3
+        },
+        "roundtrip_worst_kl": {
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "median": 0.0,
+          "n": 3
+        },
+        "roundtrip_argmax_ok": {
+          "values": [
+            16,
+            16,
+            16
+          ],
+          "median": 16,
+          "n": 3
+        },
+        "roundtrip_bit_exact": {
+          "values": [
+            16,
+            16,
+            16
+          ],
+          "median": 16,
+          "n": 3
+        },
+        "roundtrip_steps": {
+          "values": [
+            16,
+            16,
+            16
+          ],
+          "median": 16,
+          "n": 3
+        },
+        "roundtrip_pass": {
+          "values": [
+            1,
+            1,
+            1
+          ],
+          "median": 1,
+          "n": 3
+        },
+        "multi_file_prompt_tokens": {
+          "values": [
+            5828,
+            5828,
+            5828
+          ],
+          "median": 5828,
+          "n": 3
+        },
+        "ttft_ms.0_ground_truth_full_prefill": {
+          "values": [
+            3460.0,
+            3749.8,
+            3663.0
+          ],
+          "median": 3663.0,
+          "n": 3
+        },
+        "speedup_x.0_ground_truth_full_prefill": {
+          "values": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "median": 1.0,
+          "n": 3
+        },
+        "mean_kl.0_ground_truth_full_prefill": {
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "median": 0.0,
+          "n": 3
+        },
+        "worst_kl.0_ground_truth_full_prefill": {
+          "values": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "median": 0.0,
+          "n": 3
+        },
+        "argmax_ok.0_ground_truth_full_prefill": {
+          "values": [
+            32,
+            32,
+            32
+          ],
+          "median": 32,
+          "n": 3
+        },
+        "needles_ok.0_ground_truth_full_prefill": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.1_fp16_standalone_seam_0": {
+          "values": [
+            385.8,
+            391.8,
+            379.7
+          ],
+          "median": 385.8,
+          "n": 3
+        },
+        "speedup_x.1_fp16_standalone_seam_0": {
+          "values": [
+            8.97,
+            9.57,
+            9.65
+          ],
+          "median": 9.57,
+          "n": 3
+        },
+        "mean_kl.1_fp16_standalone_seam_0": {
+          "values": [
+            0.0301,
+            0.0301,
+            0.0301
+          ],
+          "median": 0.0301,
+          "n": 3
+        },
+        "worst_kl.1_fp16_standalone_seam_0": {
+          "values": [
+            0.47258,
+            0.47258,
+            0.47258
+          ],
+          "median": 0.4726,
+          "n": 3
+        },
+        "argmax_ok.1_fp16_standalone_seam_0": {
+          "values": [
+            31,
+            31,
+            31
+          ],
+          "median": 31,
+          "n": 3
+        },
+        "needles_ok.1_fp16_standalone_seam_0": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.2_fp16_standalone_seam_16": {
+          "values": [
+            721.6,
+            725.3,
+            714.9
+          ],
+          "median": 721.6,
+          "n": 3
+        },
+        "speedup_x.2_fp16_standalone_seam_16": {
+          "values": [
+            4.79,
+            5.17,
+            5.12
+          ],
+          "median": 5.12,
+          "n": 3
+        },
+        "mean_kl.2_fp16_standalone_seam_16": {
+          "values": [
+            0.03377,
+            0.03377,
+            0.03377
+          ],
+          "median": 0.0338,
+          "n": 3
+        },
+        "worst_kl.2_fp16_standalone_seam_16": {
+          "values": [
+            0.46936,
+            0.46936,
+            0.46936
+          ],
+          "median": 0.4694,
+          "n": 3
+        },
+        "argmax_ok.2_fp16_standalone_seam_16": {
+          "values": [
+            31,
+            31,
+            31
+          ],
+          "median": 31,
+          "n": 3
+        },
+        "needles_ok.2_fp16_standalone_seam_16": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.3_k3v2_standalone_seam_0": {
+          "values": [
+            376.5,
+            379.1,
+            377.7
+          ],
+          "median": 377.7,
+          "n": 3
+        },
+        "speedup_x.3_k3v2_standalone_seam_0": {
+          "values": [
+            9.19,
+            9.89,
+            9.7
+          ],
+          "median": 9.7,
+          "n": 3
+        },
+        "mean_kl.3_k3v2_standalone_seam_0": {
+          "values": [
+            0.02636,
+            0.02636,
+            0.02636
+          ],
+          "median": 0.0264,
+          "n": 3
+        },
+        "worst_kl.3_k3v2_standalone_seam_0": {
+          "values": [
+            0.26517,
+            0.26517,
+            0.26517
+          ],
+          "median": 0.2652,
+          "n": 3
+        },
+        "argmax_ok.3_k3v2_standalone_seam_0": {
+          "values": [
+            32,
+            32,
+            32
+          ],
+          "median": 32,
+          "n": 3
+        },
+        "needles_ok.3_k3v2_standalone_seam_0": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.4_k3v2_standalone_seam_16": {
+          "values": [
+            715.3,
+            712.7,
+            713.3
+          ],
+          "median": 713.3,
+          "n": 3
+        },
+        "speedup_x.4_k3v2_standalone_seam_16": {
+          "values": [
+            4.84,
+            5.26,
+            5.14
+          ],
+          "median": 5.14,
+          "n": 3
+        },
+        "mean_kl.4_k3v2_standalone_seam_16": {
+          "values": [
+            0.01311,
+            0.01311,
+            0.01311
+          ],
+          "median": 0.0131,
+          "n": 3
+        },
+        "worst_kl.4_k3v2_standalone_seam_16": {
+          "values": [
+            0.18071,
+            0.18071,
+            0.18071
+          ],
+          "median": 0.1807,
+          "n": 3
+        },
+        "argmax_ok.4_k3v2_standalone_seam_16": {
+          "values": [
+            32,
+            32,
+            32
+          ],
+          "median": 32,
+          "n": 3
+        },
+        "needles_ok.4_k3v2_standalone_seam_16": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            374.7,
+            372.7,
+            378.5
+          ],
+          "median": 374.7,
+          "n": 3
+        },
+        "speedup_x.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            9.23,
+            10.06,
+            9.68
+          ],
+          "median": 9.68,
+          "n": 3
+        },
+        "mean_kl.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            0.01876,
+            0.01876,
+            0.01876
+          ],
+          "median": 0.0188,
+          "n": 3
+        },
+        "worst_kl.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            0.30371,
+            0.30371,
+            0.30371
+          ],
+          "median": 0.3037,
+          "n": 3
+        },
+        "argmax_ok.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            31,
+            31,
+            31
+          ],
+          "median": 31,
+          "n": 3
+        },
+        "needles_ok.5_fp16_prefix_cond_seam_0": {
+          "values": [
+            2,
+            2,
+            2
+          ],
+          "median": 2,
+          "n": 3
+        },
+        "ttft_ms.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            376.0,
+            371.4,
+            372.2
+          ],
+          "median": 372.2,
+          "n": 3
+        },
+        "speedup_x.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            9.2,
+            10.1,
+            9.84
+          ],
+          "median": 9.84,
+          "n": 3
+        },
+        "mean_kl.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            0.04494,
+            0.04494,
+            0.04494
+          ],
+          "median": 0.0449,
+          "n": 3
+        },
+        "worst_kl.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            0.47491,
+            0.47491,
+            0.47491
+          ],
+          "median": 0.4749,
+          "n": 3
+        },
+        "argmax_ok.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            31,
+            31,
+            31
+          ],
+          "median": 31,
+          "n": 3
+        },
+        "needles_ok.6_k3v2_prefix_cond_seam_0": {
+          "values": [
+            1,
+            1,
+            1
+          ],
+          "median": 1,
+          "n": 3
+        },
+        "ttft_ms.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            716.5,
+            720.0,
+            709.7
+          ],
+          "median": 716.5,
+          "n": 3
+        },
+        "speedup_x.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            4.83,
+            5.21,
+            5.16
+          ],
+          "median": 5.16,
+          "n": 3
+        },
+        "mean_kl.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            0.03286,
+            0.03286,
+            0.03286
+          ],
+          "median": 0.0329,
+          "n": 3
+        },
+        "worst_kl.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            0.36978,
+            0.36978,
+            0.36978
+          ],
+          "median": 0.3698,
+          "n": 3
+        },
+        "argmax_ok.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            31,
+            31,
+            31
+          ],
+          "median": 31,
+          "n": 3
+        },
+        "needles_ok.7_k3v2_prefix_cond_seam_16": {
+          "values": [
+            1,
+            1,
+            1
+          ],
+          "median": 1,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T10:02:51Z",
+          "wall_s": 37,
+          "load_1m_at_start": 0.89,
+          "exit_code": 0,
+          "stdout": "check.r1.out",
+          "stderr": "check.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828,
+            "ttft_ms.0_ground_truth_full_prefill": 3460.0,
+            "speedup_x.0_ground_truth_full_prefill": 1.0,
+            "mean_kl.0_ground_truth_full_prefill": 0.0,
+            "worst_kl.0_ground_truth_full_prefill": 0.0,
+            "argmax_ok.0_ground_truth_full_prefill": 32,
+            "needles_ok.0_ground_truth_full_prefill": 2,
+            "ttft_ms.1_fp16_standalone_seam_0": 385.8,
+            "speedup_x.1_fp16_standalone_seam_0": 8.97,
+            "mean_kl.1_fp16_standalone_seam_0": 0.0301,
+            "worst_kl.1_fp16_standalone_seam_0": 0.47258,
+            "argmax_ok.1_fp16_standalone_seam_0": 31,
+            "needles_ok.1_fp16_standalone_seam_0": 2,
+            "ttft_ms.2_fp16_standalone_seam_16": 721.6,
+            "speedup_x.2_fp16_standalone_seam_16": 4.79,
+            "mean_kl.2_fp16_standalone_seam_16": 0.03377,
+            "worst_kl.2_fp16_standalone_seam_16": 0.46936,
+            "argmax_ok.2_fp16_standalone_seam_16": 31,
+            "needles_ok.2_fp16_standalone_seam_16": 2,
+            "ttft_ms.3_k3v2_standalone_seam_0": 376.5,
+            "speedup_x.3_k3v2_standalone_seam_0": 9.19,
+            "mean_kl.3_k3v2_standalone_seam_0": 0.02636,
+            "worst_kl.3_k3v2_standalone_seam_0": 0.26517,
+            "argmax_ok.3_k3v2_standalone_seam_0": 32,
+            "needles_ok.3_k3v2_standalone_seam_0": 2,
+            "ttft_ms.4_k3v2_standalone_seam_16": 715.3,
+            "speedup_x.4_k3v2_standalone_seam_16": 4.84,
+            "mean_kl.4_k3v2_standalone_seam_16": 0.01311,
+            "worst_kl.4_k3v2_standalone_seam_16": 0.18071,
+            "argmax_ok.4_k3v2_standalone_seam_16": 32,
+            "needles_ok.4_k3v2_standalone_seam_16": 2,
+            "ttft_ms.5_fp16_prefix_cond_seam_0": 374.7,
+            "speedup_x.5_fp16_prefix_cond_seam_0": 9.23,
+            "mean_kl.5_fp16_prefix_cond_seam_0": 0.01876,
+            "worst_kl.5_fp16_prefix_cond_seam_0": 0.30371,
+            "argmax_ok.5_fp16_prefix_cond_seam_0": 31,
+            "needles_ok.5_fp16_prefix_cond_seam_0": 2,
+            "ttft_ms.6_k3v2_prefix_cond_seam_0": 376.0,
+            "speedup_x.6_k3v2_prefix_cond_seam_0": 9.2,
+            "mean_kl.6_k3v2_prefix_cond_seam_0": 0.04494,
+            "worst_kl.6_k3v2_prefix_cond_seam_0": 0.47491,
+            "argmax_ok.6_k3v2_prefix_cond_seam_0": 31,
+            "needles_ok.6_k3v2_prefix_cond_seam_0": 1,
+            "ttft_ms.7_k3v2_prefix_cond_seam_16": 716.5,
+            "speedup_x.7_k3v2_prefix_cond_seam_16": 4.83,
+            "mean_kl.7_k3v2_prefix_cond_seam_16": 0.03286,
+            "worst_kl.7_k3v2_prefix_cond_seam_16": 0.36978,
+            "argmax_ok.7_k3v2_prefix_cond_seam_16": 31,
+            "needles_ok.7_k3v2_prefix_cond_seam_16": 1
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T10:03:28Z",
+          "wall_s": 39,
+          "load_1m_at_start": 0.92,
+          "exit_code": 0,
+          "stdout": "check.r2.out",
+          "stderr": "check.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828,
+            "ttft_ms.0_ground_truth_full_prefill": 3749.8,
+            "speedup_x.0_ground_truth_full_prefill": 1.0,
+            "mean_kl.0_ground_truth_full_prefill": 0.0,
+            "worst_kl.0_ground_truth_full_prefill": 0.0,
+            "argmax_ok.0_ground_truth_full_prefill": 32,
+            "needles_ok.0_ground_truth_full_prefill": 2,
+            "ttft_ms.1_fp16_standalone_seam_0": 391.8,
+            "speedup_x.1_fp16_standalone_seam_0": 9.57,
+            "mean_kl.1_fp16_standalone_seam_0": 0.0301,
+            "worst_kl.1_fp16_standalone_seam_0": 0.47258,
+            "argmax_ok.1_fp16_standalone_seam_0": 31,
+            "needles_ok.1_fp16_standalone_seam_0": 2,
+            "ttft_ms.2_fp16_standalone_seam_16": 725.3,
+            "speedup_x.2_fp16_standalone_seam_16": 5.17,
+            "mean_kl.2_fp16_standalone_seam_16": 0.03377,
+            "worst_kl.2_fp16_standalone_seam_16": 0.46936,
+            "argmax_ok.2_fp16_standalone_seam_16": 31,
+            "needles_ok.2_fp16_standalone_seam_16": 2,
+            "ttft_ms.3_k3v2_standalone_seam_0": 379.1,
+            "speedup_x.3_k3v2_standalone_seam_0": 9.89,
+            "mean_kl.3_k3v2_standalone_seam_0": 0.02636,
+            "worst_kl.3_k3v2_standalone_seam_0": 0.26517,
+            "argmax_ok.3_k3v2_standalone_seam_0": 32,
+            "needles_ok.3_k3v2_standalone_seam_0": 2,
+            "ttft_ms.4_k3v2_standalone_seam_16": 712.7,
+            "speedup_x.4_k3v2_standalone_seam_16": 5.26,
+            "mean_kl.4_k3v2_standalone_seam_16": 0.01311,
+            "worst_kl.4_k3v2_standalone_seam_16": 0.18071,
+            "argmax_ok.4_k3v2_standalone_seam_16": 32,
+            "needles_ok.4_k3v2_standalone_seam_16": 2,
+            "ttft_ms.5_fp16_prefix_cond_seam_0": 372.7,
+            "speedup_x.5_fp16_prefix_cond_seam_0": 10.06,
+            "mean_kl.5_fp16_prefix_cond_seam_0": 0.01876,
+            "worst_kl.5_fp16_prefix_cond_seam_0": 0.30371,
+            "argmax_ok.5_fp16_prefix_cond_seam_0": 31,
+            "needles_ok.5_fp16_prefix_cond_seam_0": 2,
+            "ttft_ms.6_k3v2_prefix_cond_seam_0": 371.4,
+            "speedup_x.6_k3v2_prefix_cond_seam_0": 10.1,
+            "mean_kl.6_k3v2_prefix_cond_seam_0": 0.04494,
+            "worst_kl.6_k3v2_prefix_cond_seam_0": 0.47491,
+            "argmax_ok.6_k3v2_prefix_cond_seam_0": 31,
+            "needles_ok.6_k3v2_prefix_cond_seam_0": 1,
+            "ttft_ms.7_k3v2_prefix_cond_seam_16": 720.0,
+            "speedup_x.7_k3v2_prefix_cond_seam_16": 5.21,
+            "mean_kl.7_k3v2_prefix_cond_seam_16": 0.03286,
+            "worst_kl.7_k3v2_prefix_cond_seam_16": 0.36978,
+            "argmax_ok.7_k3v2_prefix_cond_seam_16": 31,
+            "needles_ok.7_k3v2_prefix_cond_seam_16": 1
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T10:04:07Z",
+          "wall_s": 39,
+          "load_1m_at_start": 0.73,
+          "exit_code": 0,
+          "stdout": "check.r3.out",
+          "stderr": "check.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "roundtrip_tokens": 1014,
+            "roundtrip_mean_kl": 0.0,
+            "roundtrip_worst_kl": 0.0,
+            "roundtrip_argmax_ok": 16,
+            "roundtrip_bit_exact": 16,
+            "roundtrip_steps": 16,
+            "roundtrip_pass": 1,
+            "multi_file_prompt_tokens": 5828,
+            "ttft_ms.0_ground_truth_full_prefill": 3663.0,
+            "speedup_x.0_ground_truth_full_prefill": 1.0,
+            "mean_kl.0_ground_truth_full_prefill": 0.0,
+            "worst_kl.0_ground_truth_full_prefill": 0.0,
+            "argmax_ok.0_ground_truth_full_prefill": 32,
+            "needles_ok.0_ground_truth_full_prefill": 2,
+            "ttft_ms.1_fp16_standalone_seam_0": 379.7,
+            "speedup_x.1_fp16_standalone_seam_0": 9.65,
+            "mean_kl.1_fp16_standalone_seam_0": 0.0301,
+            "worst_kl.1_fp16_standalone_seam_0": 0.47258,
+            "argmax_ok.1_fp16_standalone_seam_0": 31,
+            "needles_ok.1_fp16_standalone_seam_0": 2,
+            "ttft_ms.2_fp16_standalone_seam_16": 714.9,
+            "speedup_x.2_fp16_standalone_seam_16": 5.12,
+            "mean_kl.2_fp16_standalone_seam_16": 0.03377,
+            "worst_kl.2_fp16_standalone_seam_16": 0.46936,
+            "argmax_ok.2_fp16_standalone_seam_16": 31,
+            "needles_ok.2_fp16_standalone_seam_16": 2,
+            "ttft_ms.3_k3v2_standalone_seam_0": 377.7,
+            "speedup_x.3_k3v2_standalone_seam_0": 9.7,
+            "mean_kl.3_k3v2_standalone_seam_0": 0.02636,
+            "worst_kl.3_k3v2_standalone_seam_0": 0.26517,
+            "argmax_ok.3_k3v2_standalone_seam_0": 32,
+            "needles_ok.3_k3v2_standalone_seam_0": 2,
+            "ttft_ms.4_k3v2_standalone_seam_16": 713.3,
+            "speedup_x.4_k3v2_standalone_seam_16": 5.14,
+            "mean_kl.4_k3v2_standalone_seam_16": 0.01311,
+            "worst_kl.4_k3v2_standalone_seam_16": 0.18071,
+            "argmax_ok.4_k3v2_standalone_seam_16": 32,
+            "needles_ok.4_k3v2_standalone_seam_16": 2,
+            "ttft_ms.5_fp16_prefix_cond_seam_0": 378.5,
+            "speedup_x.5_fp16_prefix_cond_seam_0": 9.68,
+            "mean_kl.5_fp16_prefix_cond_seam_0": 0.01876,
+            "worst_kl.5_fp16_prefix_cond_seam_0": 0.30371,
+            "argmax_ok.5_fp16_prefix_cond_seam_0": 31,
+            "needles_ok.5_fp16_prefix_cond_seam_0": 2,
+            "ttft_ms.6_k3v2_prefix_cond_seam_0": 372.2,
+            "speedup_x.6_k3v2_prefix_cond_seam_0": 9.84,
+            "mean_kl.6_k3v2_prefix_cond_seam_0": 0.04494,
+            "worst_kl.6_k3v2_prefix_cond_seam_0": 0.47491,
+            "argmax_ok.6_k3v2_prefix_cond_seam_0": 31,
+            "needles_ok.6_k3v2_prefix_cond_seam_0": 1,
+            "ttft_ms.7_k3v2_prefix_cond_seam_16": 709.7,
+            "speedup_x.7_k3v2_prefix_cond_seam_16": 5.16,
+            "mean_kl.7_k3v2_prefix_cond_seam_16": 0.03286,
+            "worst_kl.7_k3v2_prefix_cond_seam_16": 0.36978,
+            "argmax_ok.7_k3v2_prefix_cond_seam_16": 31,
+            "needles_ok.7_k3v2_prefix_cond_seam_16": 1
+          }
+        }
+      ]
+    }
+  }
+}

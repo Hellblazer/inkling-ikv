@@ -1,0 +1,299 @@
+{
+  "schema": 1,
+  "repo": "lethe",
+  "run_dir": "hellmini-2026-12-01",
+  "facts": "facts.json",
+  "overall_status": "ok",
+  "measurements": {
+    "task-bench": {
+      "parser": "task-bench",
+      "command": "/Users/hhildebrand/perf-run/lethe/target/release/lethe task-bench --effort 0.1 -n 1024 -c 49152 --with-kv4 --json /Users/hhildebrand/perf-run/lethe/perf/results-raised-taskbench-r3/hellmini-2026-12-01/task-bench.r1.json -m /Users/hhildebrand/perf-run/model/Inkling-2-Mini-Q4_K_M.gguf",
+      "status": "ok",
+      "runs_ok": 3,
+      "runs_total": 3,
+      "metrics": {
+        "total_tasks": {
+          "values": [
+            25,
+            25,
+            25
+          ],
+          "median": 25,
+          "n": 3
+        },
+        "fp16_pass": {
+          "values": [
+            24,
+            24,
+            24
+          ],
+          "median": 24,
+          "n": 3
+        },
+        "ikv_k3v2_pass": {
+          "values": [
+            17,
+            17,
+            17
+          ],
+          "median": 17,
+          "n": 3
+        },
+        "ikv_kv4_pass": {
+          "values": [
+            20,
+            20,
+            20
+          ],
+          "median": 20,
+          "n": 3
+        },
+        "ikv_kv4_evaluated": {
+          "values": [
+            25,
+            25,
+            25
+          ],
+          "median": 25,
+          "n": 3
+        },
+        "sparse_256k_pass": {
+          "values": [
+            24,
+            24,
+            24
+          ],
+          "median": 24,
+          "n": 3
+        },
+        "sparse_256k_evaluated": {
+          "values": [
+            25,
+            25,
+            25
+          ],
+          "median": 25,
+          "n": 3
+        },
+        "total_wall_sec": {
+          "values": [
+            1204.13,
+            1200.63,
+            1202.98
+          ],
+          "median": 1202.98,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.base_tokens": {
+          "values": [
+            46223,
+            46223,
+            46223
+          ],
+          "median": 46223,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.raw_ttft_ms": {
+          "values": [
+            34931.6,
+            35250.2,
+            35193.8
+          ],
+          "median": 35193.8,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.k3v2_ttft_ms": {
+          "values": [
+            781.3,
+            678.1,
+            680.2
+          ],
+          "median": 680.2,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.k3v2_ttft_speedup_x": {
+          "values": [
+            44.71,
+            51.99,
+            51.74
+          ],
+          "median": 51.74,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.k3v2_pack_ms": {
+          "values": [
+            34081.5,
+            33563.1,
+            33685.9
+          ],
+          "median": 33685.9,
+          "n": 3
+        },
+        "suite.a_c_real_codebase.kv4_ttft_ms": {
+          "values": [
+            668.9,
+            674.3,
+            668.3
+          ],
+          "median": 668.9,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.base_tokens": {
+          "values": [
+            14658,
+            14658,
+            14658
+          ],
+          "median": 14658,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.raw_ttft_ms": {
+          "values": [
+            9209.3,
+            9218.4,
+            9135.2
+          ],
+          "median": 9209.3,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.k3v2_ttft_ms": {
+          "values": [
+            418.6,
+            419.3,
+            417.6
+          ],
+          "median": 418.6,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.k3v2_ttft_speedup_x": {
+          "values": [
+            22.0,
+            21.99,
+            21.88
+          ],
+          "median": 21.99,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.k3v2_pack_ms": {
+          "values": [
+            10854.0,
+            10847.3,
+            10830.6
+          ],
+          "median": 10847.3,
+          "n": 3
+        },
+        "suite.b_ruler_multi_file.kv4_ttft_ms": {
+          "values": [
+            420.5,
+            421.0,
+            421.5
+          ],
+          "median": 421.0,
+          "n": 3
+        }
+      },
+      "runs": [
+        {
+          "run": 1,
+          "started_utc": "2026-12-01T10:24:52Z",
+          "wall_s": 1204,
+          "load_1m_at_start": 0.53,
+          "exit_code": 0,
+          "stdout": "task-bench.r1.out",
+          "stderr": "task-bench.r1.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "total_tasks": 25,
+            "fp16_pass": 24,
+            "ikv_k3v2_pass": 17,
+            "ikv_kv4_pass": 20,
+            "ikv_kv4_evaluated": 25,
+            "sparse_256k_pass": 24,
+            "sparse_256k_evaluated": 25,
+            "total_wall_sec": 1204.13,
+            "suite.a_c_real_codebase.base_tokens": 46223,
+            "suite.a_c_real_codebase.raw_ttft_ms": 34931.6,
+            "suite.a_c_real_codebase.k3v2_ttft_ms": 781.3,
+            "suite.a_c_real_codebase.k3v2_ttft_speedup_x": 44.71,
+            "suite.a_c_real_codebase.k3v2_pack_ms": 34081.5,
+            "suite.a_c_real_codebase.kv4_ttft_ms": 668.9,
+            "suite.b_ruler_multi_file.base_tokens": 14658,
+            "suite.b_ruler_multi_file.raw_ttft_ms": 9209.3,
+            "suite.b_ruler_multi_file.k3v2_ttft_ms": 418.6,
+            "suite.b_ruler_multi_file.k3v2_ttft_speedup_x": 22.0,
+            "suite.b_ruler_multi_file.k3v2_pack_ms": 10854.0,
+            "suite.b_ruler_multi_file.kv4_ttft_ms": 420.5
+          }
+        },
+        {
+          "run": 2,
+          "started_utc": "2026-12-01T10:44:56Z",
+          "wall_s": 1201,
+          "load_1m_at_start": 0.98,
+          "exit_code": 0,
+          "stdout": "task-bench.r2.out",
+          "stderr": "task-bench.r2.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "total_tasks": 25,
+            "fp16_pass": 24,
+            "ikv_k3v2_pass": 17,
+            "ikv_kv4_pass": 20,
+            "ikv_kv4_evaluated": 25,
+            "sparse_256k_pass": 24,
+            "sparse_256k_evaluated": 25,
+            "total_wall_sec": 1200.63,
+            "suite.a_c_real_codebase.base_tokens": 46223,
+            "suite.a_c_real_codebase.raw_ttft_ms": 35250.2,
+            "suite.a_c_real_codebase.k3v2_ttft_ms": 678.1,
+            "suite.a_c_real_codebase.k3v2_ttft_speedup_x": 51.99,
+            "suite.a_c_real_codebase.k3v2_pack_ms": 33563.1,
+            "suite.a_c_real_codebase.kv4_ttft_ms": 674.3,
+            "suite.b_ruler_multi_file.base_tokens": 14658,
+            "suite.b_ruler_multi_file.raw_ttft_ms": 9218.4,
+            "suite.b_ruler_multi_file.k3v2_ttft_ms": 419.3,
+            "suite.b_ruler_multi_file.k3v2_ttft_speedup_x": 21.99,
+            "suite.b_ruler_multi_file.k3v2_pack_ms": 10847.3,
+            "suite.b_ruler_multi_file.kv4_ttft_ms": 421.0
+          }
+        },
+        {
+          "run": 3,
+          "started_utc": "2026-12-01T11:04:58Z",
+          "wall_s": 1203,
+          "load_1m_at_start": 0.97,
+          "exit_code": 0,
+          "stdout": "task-bench.r3.out",
+          "stderr": "task-bench.r3.err",
+          "status": "ok",
+          "error": null,
+          "metrics": {
+            "total_tasks": 25,
+            "fp16_pass": 24,
+            "ikv_k3v2_pass": 17,
+            "ikv_kv4_pass": 20,
+            "ikv_kv4_evaluated": 25,
+            "sparse_256k_pass": 24,
+            "sparse_256k_evaluated": 25,
+            "total_wall_sec": 1202.98,
+            "suite.a_c_real_codebase.base_tokens": 46223,
+            "suite.a_c_real_codebase.raw_ttft_ms": 35193.8,
+            "suite.a_c_real_codebase.k3v2_ttft_ms": 680.2,
+            "suite.a_c_real_codebase.k3v2_ttft_speedup_x": 51.74,
+            "suite.a_c_real_codebase.k3v2_pack_ms": 33685.9,
+            "suite.a_c_real_codebase.kv4_ttft_ms": 668.3,
+            "suite.b_ruler_multi_file.base_tokens": 14658,
+            "suite.b_ruler_multi_file.raw_ttft_ms": 9135.2,
+            "suite.b_ruler_multi_file.k3v2_ttft_ms": 417.6,
+            "suite.b_ruler_multi_file.k3v2_ttft_speedup_x": 21.88,
+            "suite.b_ruler_multi_file.k3v2_pack_ms": 10830.6,
+            "suite.b_ruler_multi_file.kv4_ttft_ms": 421.5
+          }
+        }
+      ]
+    }
+  }
+}

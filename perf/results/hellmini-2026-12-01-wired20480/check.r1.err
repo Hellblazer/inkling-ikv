@@ -1,0 +1,4 @@
+[phlegethon] weights in 2 Metal buffers (maxBufferLength 13.32 GiB, limit 13.32 GiB): 13.08 + 3.18 GiB
+[phlegethon] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 75.6 MiB params) in 67.95ms
+[phlegethon] warmed 16.3 GiB of weights in 419ms
+[tmp-sweep] removed 13 stale /tmp/lethe_test_*.ikv file(s) (1.72 GiB) left by dead processes

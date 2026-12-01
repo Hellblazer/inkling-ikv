@@ -1,0 +1,197 @@
+{
+  "benchmark": "lethe-25-task-long-context",
+  "complete": true,
+  "swa_window_tokens": 1024,
+  "effort": 0.10,
+  "max_new": 1024,
+  "total_wall_sec": 936.66,
+  "overall": {
+    "total_tasks": 25,
+    "fp16_pass": 24,
+    "fp16_pct": 96.00,
+    "ikv_k3v2_pass": 20,
+    "ikv_k3v2_pct": 80.00,
+    "sparse_256k_evaluated": 0,
+    "sparse_256k_pass": 0,
+    "sparse_256k_pct": 0.00,
+    "ikv_kv4_evaluated": 25,
+    "ikv_kv4_pass": 17
+  },
+  "categories": [
+    {"name": "Single-Hop Code", "total": 5, "fp16_pass": 5, "ikv_k3v2_pass": 5, "sparse_256k_pass": 0, "ikv_kv4_pass": 5},
+    {"name": "Multi-Hop Code", "total": 5, "fp16_pass": 5, "ikv_k3v2_pass": 5, "sparse_256k_pass": 0, "ikv_kv4_pass": 5},
+    {"name": "Code Logic", "total": 5, "fp16_pass": 4, "ikv_k3v2_pass": 5, "sparse_256k_pass": 0, "ikv_kv4_pass": 5},
+    {"name": "RULER Var-Track", "total": 5, "fp16_pass": 5, "ikv_k3v2_pass": 3, "sparse_256k_pass": 0, "ikv_kv4_pass": 0},
+    {"name": "RULER Multi-Needle", "total": 5, "fp16_pass": 5, "ikv_k3v2_pass": 2, "sparse_256k_pass": 0, "ikv_kv4_pass": 2}
+  ],
+  "suites": [
+    {
+      "name": "A+C (Real Codebase)", "n_files": 5, "n_tasks": 15, "sys_tokens": 62, "files_tokens": 46161, "base_tokens": 46223,
+      "n_far_pages": 706, "sparse_top_k": 48, "sparse_active_pct": 6.80,
+      "raw_fp16_bytes": 2370633728, "k3v2_disk_bytes": 403697664, "k3v2_compression_x": 5.87, "k3v2_pack_ms": 50280.8,
+      "raw_prefill_ms": 55871.2, "raw_mean_q_ms": 338.3, "raw_ttft_ms": 56209.5,
+      "k3v2_open_ms": 12.5, "k3v2_sys_ms": 225.7, "k3v2_stitch_ms": 295.2, "k3v2_mean_q_ms": 335.3, "k3v2_ttft_ms": 868.7,
+      "k3v2_ttft_speedup_x": 64.70, "k3v2_swa_skipped": 4, "kv4_disk_bytes": 624685056, "kv4_ttft_ms": 892.6
+    },
+    {
+      "name": "B (RULER Multi-File)", "n_files": 3, "n_tasks": 10, "sys_tokens": 60, "files_tokens": 14598, "base_tokens": 14658,
+      "n_far_pages": 213, "sparse_top_k": 26, "sparse_active_pct": 12.21,
+      "raw_fp16_bytes": 993165312, "k3v2_disk_bytes": 169951232, "k3v2_compression_x": 5.84, "k3v2_pack_ms": 15900.1,
+      "raw_prefill_ms": 15696.7, "raw_mean_q_ms": 257.4, "raw_ttft_ms": 15954.2,
+      "k3v2_open_ms": 8.2, "k3v2_sys_ms": 212.7, "k3v2_stitch_ms": 110.8, "k3v2_mean_q_ms": 249.5, "k3v2_ttft_ms": 581.2,
+      "k3v2_ttft_speedup_x": 27.45, "k3v2_swa_skipped": 2, "kv4_disk_bytes": 262356992, "kv4_ttft_ms": 595.8
+    }
+  ],
+  "tasks": [
+    {
+      "id": "A01", "suite": "A+C (Real Codebase)", "category": "Single-Hop Code", "min_dist_tok": 46050, "max_dist_tok": 46050,
+      "fp16_pass": true, "fp16_gen_tok": 107, "fp16_answer": "T_Q4_K = 12; type_block(T_Q4_K) = (144, 256).", "fp16_think_chars": 215,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 120, "ikv_k3v2_answer": "T_Q4_K = 12; type_block(T_Q4_K) = (144, 256).",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A02", "suite": "A+C (Real Codebase)", "category": "Single-Hop Code", "min_dist_tok": 38779, "max_dist_tok": 43036,
+      "fp16_pass": true, "fp16_gen_tok": 163, "fp16_answer": "MTLMathMode::Fast, MTLLanguageVersion::Version4_0, MTLDispatchType::Concurrent", "fp16_think_chars": 418,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 184, "ikv_k3v2_answer": "MTLMathMode::Fast, MTLLanguageVersion::Version4_0, MTLDispatchType::Concurrent",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A03", "suite": "A+C (Real Codebase)", "category": "Single-Hop Code", "min_dist_tok": 28799, "max_dist_tok": 29048,
+      "fp16_pass": true, "fp16_gen_tok": 86, "fp16_answer": "2; `eng.release_batch()`", "fp16_think_chars": 237,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 113, "ikv_k3v2_answer": "2; `eng.release_batch()`",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A04", "suite": "A+C (Real Codebase)", "category": "Single-Hop Code", "min_dist_tok": 22814, "max_dist_tok": 24341,
+      "fp16_pass": true, "fp16_gen_tok": 320, "fp16_answer": "- Magic: `b\"ILOR0001\"` (8 bytes, checked against `raw[0..8]`) - `hlen` = `u32::from_le_bytes(raw[8..12])`; `data_start = 12 + hlen` - Linear...", "fp16_think_chars": 551,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 308, "ikv_k3v2_answer": "- Magic: `b\"ILOR0001\"` (`raw[0..8]`) - `data_start = 12 + hlen`, where `hlen` is the little-endian u32 at `raw[8..12]` - Linear LoRA max ran...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A05", "suite": "A+C (Real Codebase)", "category": "Single-Hop Code", "min_dist_tok": 24929, "max_dist_tok": 24929,
+      "fp16_pass": true, "fp16_gen_tok": 244, "fp16_answer": "- `kind` 0 = attn (k/v/attn sconv) - `kind` 1 = mlp (mlp sconv) - `kind` 2 = global (attn_res, msg_query) The u32 byte-offset field is `pb_o...", "fp16_think_chars": 439,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 247, "ikv_k3v2_answer": "- `kind = 0`: attention (k/v/attn sconv) - `kind = 1`: MLP (mlp sconv) - `kind = 2`: global (attn_res, msg_query) The u32 byte-offset field ...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A06", "suite": "A+C (Real Codebase)", "category": "Multi-Hop Code", "min_dist_tok": 41986, "max_dist_tok": 44461,
+      "fp16_pass": true, "fp16_gen_tok": 208, "fp16_answer": "(1) 16384 bytes (`let page = 16384usize;`). (2) `Gpu::buffer_nocopy`, passing `MTLResourceOptions::StorageModeShared`.", "fp16_think_chars": 487,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 620, "ikv_k3v2_answer": "(1) 16384 bytes (`let page = 16384usize;`). (2) `Gpu::buffer_nocopy`, passing `MTLResourceOptions::StorageModeShared`.",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A07", "suite": "A+C (Real Codebase)", "category": "Multi-Hop Code", "min_dist_tok": 24052, "max_dist_tok": 46034,
+      "fp16_pass": true, "fp16_gen_tok": 222, "fp16_answer": "(1) Q6_K: type ID `14` (`T_Q6_K`), `(210, 256)` bytes/elements per block. (2) Both `linear_scale` and `moe_scale` default to `2.0` when omit...", "fp16_think_chars": 390,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 375, "ikv_k3v2_answer": "(1) Q6_K: type ID `14` (`T_Q6_K`), `(bytes_per_block, elements_per_block) = (210, 256)`. (2) `linear_scale` and `moe_scale` both default to ...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A08", "suite": "A+C (Real Codebase)", "category": "Multi-Hop Code", "min_dist_tok": 15104, "max_dist_tok": 38366,
+      "fp16_pass": true, "fp16_gen_tok": 167, "fp16_answer": "(1) `Enc::dispatch_indirect`; (2) `PersonaHook::encode_moe_gu_pf_lora`, dispatching on `eng.act_buf()`.", "fp16_think_chars": 350,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 377, "ikv_k3v2_answer": "(1) `Enc::dispatch_indirect`. (2) `PersonaHook::encode_moe_gu_pf_lora`, calling it on `eng.act_buf()`.",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A09", "suite": "A+C (Real Codebase)", "category": "Multi-Hop Code", "min_dist_tok": 4774, "max_dist_tok": 30387,
+      "fp16_pass": true, "fp16_gen_tok": 370, "fp16_answer": "(1) `Session::resume`. (2) `reuse_len` is non-zero only when: - `bkey == pcache.blend_key` - `!pcache.toks.is_empty()` - `toks.len() > pcach...", "fp16_think_chars": 695,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 534, "ikv_k3v2_answer": "(1) `Session::resume(&eng, &tk, reuse_len)`. (2) `reuse_len` is non-zero only when all hold: `bkey == pcache.blend_key`, `!pcache.toks.is_em...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "A10", "suite": "A+C (Real Codebase)", "category": "Multi-Hop Code", "min_dist_tok": 29858, "max_dist_tok": 45526,
+      "fp16_pass": true, "fp16_gen_tok": 454, "fp16_answer": "1. `self.ne[0] / be as u64 * bs as u64` (with `(bs, be) = type_block(self.ty)`). 2. `self.queue.commandBufferWithUnretainedReferences()`. 3....", "fp16_think_chars": 1028,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 461, "ikv_k3v2_answer": "(1) `Tensor::row_bytes`: `self.ne[0] / be as u64 * bs as u64`, where `(bs, be) = type_block(self.ty)` (elements-per-block `be`, bytes-per-bl...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "C01", "suite": "A+C (Real Codebase)", "category": "Code Logic", "min_dist_tok": 43869, "max_dist_tok": 44130,
+      "fp16_pass": true, "fp16_gen_tok": 354, "fp16_answer": "Default `align` is `32` (`_ => 32`). `data_off` is `(r.p as u64).div_ceil(align) * align` — `r.p` rounded up to the next multiple of `align`...", "fp16_think_chars": 656,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 295, "ikv_k3v2_answer": "Default alignment is `32` (`_ => 32`). `data_off` is computed as `(r.p as u64).div_ceil(align) * align` (i.e. `r.p` rounded up to the next m...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "C02", "suite": "A+C (Real Codebase)", "category": "Code Logic", "min_dist_tok": 41946, "max_dist_tok": 43182,
+      "fp16_pass": true, "fp16_gen_tok": 634, "fp16_answer": "(1) `Gpu::pso(&self, ...)` caches compiled pipelines in `psos: RefCell<HashMap<String, Pso>>`. The `&self` is not immutable: on a miss it bo...", "fp16_think_chars": 1719,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 688, "ikv_k3v2_answer": "(1) `Gpu::pso(&self, ...)` uses interior mutability: `psos: RefCell<HashMap<String, Pso>>`. It first does a short `borrow()` lookup; on miss...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "C03", "suite": "A+C (Real Codebase)", "category": "Code Logic", "min_dist_tok": 28405, "max_dist_tok": 30701,
+      "fp16_pass": false, "fp16_gen_tok": 1024, "fp16_answer": "", "fp16_think_chars": 3183,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 648, "ikv_k3v2_answer": "`pending` holds the last generated token that has not yet been fed through the model; a later `prefill()`/`prefill_until()` prepends it to t...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "C04", "suite": "A+C (Real Codebase)", "category": "Code Logic", "min_dist_tok": 19429, "max_dist_tok": 19910,
+      "fp16_pass": true, "fp16_gen_tok": 771, "fp16_answer": "(1) `mix` is clamped to `[0.0, 1.0]`; `strength` to `[0.0, 3.0]`. (2) `w0 = 0.0` if `strength == 0.0`, else `strength * (1.0 - mix)`; `w1 = ...", "fp16_think_chars": 1150,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 641, "ikv_k3v2_answer": "(1) `mix` is clamped to `[0.0, 1.0]`; `strength` to `[0.0, 3.0]`. (2) `w0 = if strength == 0.0 { 0.0 } else { strength * (1.0 - mix) }`; `w1...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "C05", "suite": "A+C (Real Codebase)", "category": "Code Logic", "min_dist_tok": 7968, "max_dist_tok": 11214,
+      "fp16_pass": true, "fp16_gen_tok": 398, "fp16_answer": "(1) It inserts a zero-width space (`\\u{200b}`) after the leading `<`, e.g. `<|content_text|>` → `<\\u{200b}|content_text|>`, so the literal t...", "fp16_think_chars": 880,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 546, "ikv_k3v2_answer": "(1) It inserts a zero-width space (`\\u{200b}`) right after the leading `<` of any matched special-token prefix, e.g. `<|end_message|>` becom...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "B01", "suite": "B (RULER Multi-File)", "category": "RULER Var-Track", "min_dist_tok": 4331, "max_dist_tok": 13697,
+      "fp16_pass": true, "fp16_gen_tok": 599, "fp16_answer": "TITAN-KESTREL-841", "fp16_think_chars": 1356,
+      "ikv_k3v2_pass": false, "ikv_k3v2_gen_tok": 1024, "ikv_k3v2_answer": "",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B02", "suite": "B (RULER Multi-File)", "category": "RULER Var-Track", "min_dist_tok": 3937, "max_dist_tok": 13047,
+      "fp16_pass": true, "fp16_gen_tok": 670, "fp16_answer": "COBALT-FJORD-293", "fp16_think_chars": 1568,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 789, "ikv_k3v2_answer": "COBALT-FJORD-293",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B03", "suite": "B (RULER Multi-File)", "category": "RULER Var-Track", "min_dist_tok": 3870, "max_dist_tok": 12333,
+      "fp16_pass": true, "fp16_gen_tok": 639, "fp16_answer": "QUARTZ-VORTEX-617", "fp16_think_chars": 1452,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 772, "ikv_k3v2_answer": "QUARTZ-VORTEX-617",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B04", "suite": "B (RULER Multi-File)", "category": "RULER Var-Track", "min_dist_tok": 4266, "max_dist_tok": 11388,
+      "fp16_pass": true, "fp16_gen_tok": 627, "fp16_answer": "AMBER-PRISM-509", "fp16_think_chars": 1435,
+      "ikv_k3v2_pass": false, "ikv_k3v2_gen_tok": 1024, "ikv_k3v2_answer": "",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B05", "suite": "B (RULER Multi-File)", "category": "RULER Var-Track", "min_dist_tok": 3891, "max_dist_tok": 10733,
+      "fp16_pass": true, "fp16_gen_tok": 619, "fp16_answer": "ONYX-SUMMIT-734", "fp16_think_chars": 1436,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 974, "ikv_k3v2_answer": "ONYX-SUMMIT-734",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B06", "suite": "B (RULER Multi-File)", "category": "RULER Multi-Needle", "min_dist_tok": 4642, "max_dist_tok": 13354,
+      "fp16_pass": true, "fp16_gen_tok": 261, "fp16_answer": "NODE-A47, NODE-C19, NODE-F82, NODE-K53", "fp16_think_chars": 668,
+      "ikv_k3v2_pass": false, "ikv_k3v2_gen_tok": 590, "ikv_k3v2_answer": "Only one log file was provided; it contains 2 CRITICAL [HEALTH_ALERT] records: - NODE-A47 - NODE-C19 (NODE-W12 is WARN, so excluded. The oth...",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B07", "suite": "B (RULER Multi-File)", "category": "RULER Multi-Needle", "min_dist_tok": 4245, "max_dist_tok": 12702,
+      "fp16_pass": true, "fp16_gen_tok": 198, "fp16_answer": "radix-router, p99_ms=318", "fp16_think_chars": 502,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 216, "ikv_k3v2_answer": "radix-router — p99_ms=318",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    },
+    {
+      "id": "B08", "suite": "B (RULER Multi-File)", "category": "RULER Multi-Needle", "min_dist_tok": 4310, "max_dist_tok": 11719,
+      "fp16_pass": true, "fp16_gen_tok": 236, "fp16_answer": "PROJECT-HELIOS gpu_units: 125 (ALPHA), 240 (BETA), 185 (GAMMA). Exact total: 550.", "fp16_think_chars": 548,
+      "ikv_k3v2_pass": false, "ikv_k3v2_gen_tok": 1024, "ikv_k3v2_answer": "",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B09", "suite": "B (RULER Multi-File)", "category": "RULER Multi-Needle", "min_dist_tok": 3901, "max_dist_tok": 11349,
+      "fp16_pass": true, "fp16_gen_tok": 183, "fp16_answer": "EU-WEST-4: 19420; US-EAST-7: 24815; AP-SOUTH-2: 31608", "fp16_think_chars": 422,
+      "ikv_k3v2_pass": false, "ikv_k3v2_gen_tok": 386, "ikv_k3v2_answer": "EU-WEST-4: reserve_port=19420 (window=03:15UTC). US-EAST-7 and AP-SOUTH-2: no [MAINT_SLOT] entries found in the provided log.",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": false
+    },
+    {
+      "id": "B10", "suite": "B (RULER Multi-File)", "category": "RULER Multi-Needle", "min_dist_tok": 4291, "max_dist_tok": 12358,
+      "fp16_pass": true, "fp16_gen_tok": 203, "fp16_answer": "SUBSYS-CRYOGEN: lead_engineer=\"Dr. Nadia Kowalski\"; firmware_ver=\"v4.19.7-rc3\"; sha_tag=\"9F4C-E208\"", "fp16_think_chars": 396,
+      "ikv_k3v2_pass": true, "ikv_k3v2_gen_tok": 301, "ikv_k3v2_answer": "SUBSYS-CRYOGEN: - lead_engineer: Dr. Nadia Kowalski - firmware_ver: v4.19.7-rc3 - sha_tag: 9F4C-E208",
+      "sparse_256k_pass": null, "sparse_256k_answer": null, "ikv_kv4_pass": true
+    }
+  ]
+}

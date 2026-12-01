@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "repo": "lethe",
+  "script_sha256": "8d5ce3f4eca07f45ffae514a3e8133520248badbaf190e3f530e789f38cc9c50",
+  "reps": 3,
+  "only": [
+    "task-bench"
+  ],
+  "host": {
+    "name": "constantine",
+    "hw_model": "Mac16,5",
+    "chip": "Apple M4 Max",
+    "gpu_cores": 40,
+    "cpu_cores_performance": 12,
+    "cpu_cores_efficiency": 4,
+    "memory_bytes": 137438953472,
+    "macos": "27.2",
+    "macos_build": "26B123"
+  },
+  "iogpu_wired_limit_mb": "0",
+  "raised_wired_limit_allowed": false,
+  "repo_git": {
+    "path": "/Volumes/SanHell/git/lethe-perf",
+    "commit": "3ed5d096e13d4734136f90fad2a6b316dd877616",
+    "toplevel": "/Volumes/SanHell/git/lethe-perf",
+    "branch": "feature/perf-record",
+    "dirty": false,
+    "dirty_paths": 0
+  },
+  "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "python_version": "3.13.13",
+  "env_removed_from_runs": [],
+  "phlegethon_checkout_git": {
+    "path": "/Volumes/SanHell/git/phlegethon",
+    "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+    "toplevel": "/Volumes/SanHell/git/phlegethon",
+    "branch": "main",
+    "dirty": false,
+    "dirty_paths": 0
+  },
+  "phlegethon_commit_pinned_by_release_workflow": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+  "binary": {
+    "path": "/Volumes/SanHell/git/lethe-perfbuild/target/release/lethe",
+    "sha256": "ed756ebca557ff58c638a48d2e8795cded6fa16a02af5023bbc170a1ff0e0a71",
+    "size_bytes": 2305192,
+    "built_from_git": {
+      "path": "/Volumes/SanHell/git/lethe-perfbuild",
+      "commit": "3b2802c16ed8755f29d0bea38119fa6d9a213b51",
+      "toplevel": "/Volumes/SanHell/git/lethe-perfbuild",
+      "branch": "HEAD",
+      "dirty": false,
+      "dirty_paths": 0
+    },
+    "built_against_phlegethon_git": {
+      "path": "/Volumes/SanHell/git/phlegethon",
+      "commit": "f9819cbc141d6d7a7f04dd1ed02cb39bbe615511",
+      "toplevel": "/Volumes/SanHell/git/phlegethon",
+      "branch": "main",
+      "dirty": false,
+      "dirty_paths": 0
+    }
+  },
+  "gguf": {
+    "path": "/Volumes/SanHell/hf-cache/provenance/lmstudio-community__Inkling-2-Mini-GGUF/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf",
+    "size_bytes": 17478094048,
+    "sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_from_cache": true,
+    "expected_sha256": "dac3702abcb5684cbcb1fbd148d94b2d531283be974630ac61964d194db483de",
+    "sha256_matches_expected": true
+  },
+  "started_utc": "2026-12-01T10:21:21Z",
+  "power_start": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=37879907)\t80%; AC attached; not charging present: true"
+  },
+  "load_average_start": [
+    5.36,
+    7.76,
+    7.78
+  ],
+  "finished_utc": "2026-12-01T11:07:53Z",
+  "power_end": {
+    "source": "AC Power",
+    "raw": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=37879907)\t80%; AC attached; not charging present: true"
+  },
+  "load_average_end": [
+    1.67,
+    1.83,
+    2.16
+  ],
+  "interrupted": false,
+  "iogpu_wired_limit_mb_end": "0",
+  "wired_limit_changed_during_run": false
+}
