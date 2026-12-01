@@ -1,0 +1,184 @@
+name: Release
+
+# Builds the lethe binary on hellmini (self-hosted lab pool, class lab-mac-m) the way phlegethon's release is
+# built: source paths remapped to /build/lethe, /build/phlegethon and /cargo, symbols stripped at link (-Wl,-S), a
+# pinned target dir, --locked. lethe depends on phlegethon by path (`../phlegethon`), so phlegethon is checked
+# out beside it at the commit pinned in PHLEGETHON_REF below.
+#
+# A v* tag push (the release cut, done by a person) attaches the binary, SHA256SUMS and build-facts.json to a
+# DRAFT release; publishing it is a separate, manual step. A manual run, on any ref, builds the same files and
+# keeps them as a workflow artifact only.
+#
+# No tests run here; a release publishes what was reviewed and tested before the tag. No hosted fallback: a
+# hosted runner's toolchain cannot match the pool's, so with the pool off (LETHE_CI_POOL=off) the run fails by
+# name.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# One release build at a time, whatever the ref: every run uses the same target dir on the host.
+concurrency:
+  group: lethe-release-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.95.0"
+  CARGO_TERM_COLOR: never
+  # The phlegethon commit this release links against (origin/main when this was written). Change it in the
+  # same commit that moves lethe to a newer phlegethon.
+  PHLEGETHON_REF: f9819cbc141d6d7a7f04dd1ed02cb39bbe615511
+  TARGET_DIR: /tmp/lethe-build/target
+
+jobs:
+  # With the pool off a lab-mac-m job would sit queued for a day; fail at once instead.
+  pool-on:
+    name: pool is on
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check LETHE_CI_POOL
+        env:
+          POOL: ${{ vars.LETHE_CI_POOL }}
+        run: |
+          [ "$POOL" != off ] || { echo "::error::LETHE_CI_POOL=off: release builds run on hellmini only"; exit 1; }
+
+  build:
+    name: build on hellmini
+    needs: pool-on
+    runs-on: lab-mac-m
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      # Everything the later steps need, checked before a LTO build rather than after it.
+      - name: Pre-flight
+        shell: bash
+        run: |
+          set -u
+          [ "$RUNNER_ENVIRONMENT" = self-hosted ] || { echo "::error::release builds run on the pool only"; exit 1; }
+          missing=0
+          for b in git gh shasum python3 /usr/bin/vtool; do
+            command -v "$b" >/dev/null 2>&1 || { echo "::error::host missing: $b"; missing=1; }
+          done
+          cargo_bin="$HOME/.cargo/bin"
+          [ -x "$cargo_bin/cargo" ] || { echo "::error::no cargo in $cargo_bin (user=$(id -un))"; missing=1; }
+          # Captured first: grep -q on a live pipe can SIGPIPE rustup and fail the step under pipefail.
+          toolchains=$("$cargo_bin/rustup" toolchain list 2>/dev/null || true)
+          printf '%s\n' "$toolchains" | grep "^$RUST_TOOLCHAIN" >/dev/null \
+            || { echo "::error::toolchain $RUST_TOOLCHAIN not installed on the pool host"; missing=1; }
+          printf '%s' "$PHLEGETHON_REF" | grep -E '^[0-9a-f]{40}$' >/dev/null \
+            || { echo "::error::PHLEGETHON_REF is not a full 40-hex commit sha"; missing=1; }
+          mkdir -p "$(dirname "$TARGET_DIR")" && [ -w "$(dirname "$TARGET_DIR")" ] \
+            || { echo "::error::$(dirname "$TARGET_DIR") is not writable by $(id -un)"; missing=1; }
+          [ "$missing" = 0 ] || exit 1
+          echo "$cargo_bin" >> "$GITHUB_PATH"
+          { echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN"; echo "CARGO_BUILD_JOBS=6"; } >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: lethe
+          persist-credentials: false
+
+      # Cargo.toml has `phlegethon = { path = "../phlegethon" }`: the two trees sit side by side.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: Hellblazer/phlegethon
+          ref: ${{ env.PHLEGETHON_REF }}
+          path: phlegethon
+          persist-credentials: false
+
+      - name: Build
+        shell: bash
+        working-directory: lethe
+        run: |
+          set -eu
+          src=$(pwd -P)
+          dep=$(cd ../phlegethon && pwd -P)
+          cargo_home=${CARGO_HOME:-$HOME/.cargo}
+          LETHE_COMMIT=$(git rev-parse HEAD)
+          PHLEGETHON_COMMIT=$(git -C ../phlegethon rev-parse HEAD)
+          [ "$PHLEGETHON_COMMIT" = "$PHLEGETHON_REF" ] \
+            || { echo "::error::phlegethon checked out at $PHLEGETHON_COMMIT, not $PHLEGETHON_REF"; exit 1; }
+          export RUSTFLAGS="--remap-path-prefix=$src=/build/lethe --remap-path-prefix=$dep=/build/phlegethon --remap-path-prefix=$cargo_home=/cargo -C link-arg=-Wl,-S"
+          rm -rf "$TARGET_DIR"
+          cargo build --release --locked --target-dir "$TARGET_DIR"
+          { echo "LETHE_COMMIT=$LETHE_COMMIT"; echo "PHLEGETHON_COMMIT=$PHLEGETHON_COMMIT"; echo "RUSTFLAGS=$RUSTFLAGS"; } >> "$GITHUB_ENV"
+
+      - name: Build facts and release files
+        shell: bash
+        working-directory: lethe
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          cp "$TARGET_DIR/release/lethe" "$out/lethe"
+          cd "$out"
+          python3 - <<'EOF'
+          import hashlib, json, os, subprocess
+          def run(*cmd):
+              return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+          data = open("lethe", "rb").read()
+          vtool = run("/usr/bin/vtool", "-show-build", "lethe")
+          minos = [l.split()[1] for l in vtool.splitlines() if l.split()[:1] == ["minos"]]
+          assert len(minos) == 1, vtool
+          facts = {
+              "commit": os.environ["LETHE_COMMIT"],
+              "phlegethon_commit": os.environ["PHLEGETHON_COMMIT"],
+              "rustc_vV": run("rustc", "-vV"),
+              "cargo_version": run("cargo", "--version").strip(),
+              "rustflags": os.environ["RUSTFLAGS"],
+              "binary": {"name": "lethe", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)},
+              "minos": minos[0],
+              "vtool_show_build": vtool,
+          }
+          json.dump(facts, open("build-facts.json", "w"), indent=2)
+          open("build-facts.json", "a").write("\n")
+          EOF
+          shasum -a 256 lethe > SHA256SUMS
+          python3 - <<'EOF'
+          import json, os
+          facts = json.load(open("build-facts.json"))
+          summed = open("SHA256SUMS").read().split()[0]
+          assert facts["binary"]["sha256"] == summed, (facts["binary"]["sha256"], summed)
+          s = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          s.write(f"### lethe {facts['commit'][:12]} (phlegethon {facts['phlegethon_commit'][:12]})\n\n")
+          s.write(f"sha256 `{summed}`, {facts['binary']['size']} bytes, minos {facts['minos']}\n\n")
+          s.write(f"{facts['rustc_vV'].splitlines()[0]}; {facts['cargo_version']}\n")
+          EOF
+
+      - name: Clean target dir
+        if: always()
+        shell: bash
+        run: rm -rf "$TARGET_DIR"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lethe-${{ github.sha }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          overwrite: true
+
+      # Tag pushes only: a manual run on a tag ref builds the artifact and stops here.
+      - name: Draft release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/out"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ] \
+              || { echo "::error::release $TAG is already published; not replacing its files"; exit 1; }
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber lethe SHA256SUMS build-facts.json
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+              --title "lethe $TAG" \
+              --notes "Built on hellmini (lab-mac-m) from ${LETHE_COMMIT} with phlegethon ${PHLEGETHON_COMMIT}. SHA256SUMS and build-facts.json describe the build. To install it, follow Download a release in the README: https://github.com/Hellblazer/lethe#download-a-release. The binary is ad-hoc signed and not notarized." \
+              lethe SHA256SUMS build-facts.json
+          fi
