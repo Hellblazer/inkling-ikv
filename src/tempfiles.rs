@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! Stale temp-file sweep for the command-line paths.
 //!
 //! `check` and `task-bench` pack cartridges into `/tmp/<prefix><pid>_*.ikv` and rely on

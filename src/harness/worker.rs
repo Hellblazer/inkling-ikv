@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Single-Engine Cooperative GPU Worker Thread.
 //!
 //! Owns the ONLY `Engine` + `Tokenizer` instance in the process (100% OOM-safe — never spawns a

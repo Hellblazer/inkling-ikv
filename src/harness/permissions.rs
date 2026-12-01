@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Strict canonical-path permission policy for the `lethe` coding-agent harness.
 //!
 //! Policy contract:

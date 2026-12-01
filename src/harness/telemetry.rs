@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Real-time Dual Token Telemetry for the `lethe` TUI harness.
 //!
 //! Tracks and compares:

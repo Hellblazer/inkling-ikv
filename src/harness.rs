@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Interactive coding-agent TUI harness for `lethe` (`lethe tui` / `harness`).
 //!
 //! Combines:

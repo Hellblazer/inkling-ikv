@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Hal Hildebrand
+
 //! clippy's `disallowed_methods` (clippy.toml) sees method calls, not macros, so a raw Objective-C send of the bare wait,
 //! `msg_send![cb, waitUntilCompleted]`, would get past it. No code here needs `msg_send`; this keeps it that way.
 

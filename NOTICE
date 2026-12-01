@@ -1,0 +1,11 @@
+lethe
+Copyright (C) 2026 Eris (upstream work)
+Copyright (C) 2026 Hal Hildebrand (changes in this fork)
+
+All of the above is licensed under GPL-3.0-or-later; see LICENSE.
+
+Upstream: https://github.com/Eriskii/inkling-ikv
+Fork point: upstream commit ab18bc6
+Fork: https://github.com/Hellblazer/lethe
+
+Source files modified in this fork carry a dated modification line, as GPLv3 section 5(a) requires. Files added in this fork carry an SPDX line and a copyright line.
