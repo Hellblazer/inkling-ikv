@@ -1,0 +1,137 @@
+name: CI
+
+# No model is loaded and no GGUF is needed (the model-backed tests are #[ignore]; the rest need no Metal device).
+# Runs on the PR, not on the merge push: PRs are squash-merged after passing, so main is never re-tested.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'clippy.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.95.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    name: build, test, clippy
+    # Pool: hellmini (self-hosted, class lab-mac-m, single-use runner), only when the repo variable LETHE_CI_POOL is not
+    # `off` and the event is a manual run or a PR whose head repo is this repo. Everything else, a fork PR
+    # included, runs on hosted macos-15 and never reaches owned hardware.
+    runs-on: ${{ vars.LETHE_CI_POOL != 'off' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lab-mac-m' || 'macos-15' }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: lethe
+    steps:
+      # Cargo.toml depends on `phlegethon = { path = "../phlegethon" }`: both trees sit side by side.
+      # A change in phlegethon main is not a trigger here; this run tests lethe against main as it is.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: lethe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: Hellblazer/phlegethon
+          ref: main
+          path: phlegethon
+          persist-credentials: false
+
+      # The pool host carries the pinned toolchain under its own rustup; fail by name if it does not.
+      # lab-mac-m is 6 cores and macOS enforces no cap, so the job limits itself.
+      - name: Pool toolchain present
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -eu
+          [ -x "$HOME/.cargo/bin/cargo" ] || { echo "::error::no cargo in $HOME/.cargo/bin (user=$(id -un))"; exit 1; }
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          { echo "CARGO_BUILD_JOBS=6"; echo "RUST_TEST_THREADS=6"; } >> "$GITHUB_ENV"
+          cargo +"$RUST_TOOLCHAIN" --version
+          cargo +"$RUST_TOOLCHAIN" clippy --version
+
+      # Hosted images do not carry the pinned toolchain; rustup installs the exact version.
+      - name: Install pinned toolchain (hosted)
+        if: runner.environment != 'self-hosted'
+        shell: bash
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+
+      # Hosted only: a single-use pool runner starts clean, so a cache there would be written and never read.
+      - name: Cache cargo (hosted)
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            lethe/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('lethe/Cargo.lock', 'phlegethon/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Build
+        id: build
+        run: cargo +"$RUST_TOOLCHAIN" build --release --locked
+
+      # Cargo.toml denies clippy::disallowed_methods; the list is in clippy.toml. Only that lint gates.
+      - name: Clippy disallowed methods
+        id: clippy
+        run: cargo +"$RUST_TOOLCHAIN" clippy --locked --all-targets --all-features -- -A clippy::all -D clippy::disallowed_methods
+
+      # Unit tests (src/main.rs), tests/no_raw_msg_send.rs and doctests. Each binary must pass at least one test.
+      - name: Test
+        id: test
+        shell: bash
+        run: |
+          set -eo pipefail
+          log="$RUNNER_TEMP/test.log"
+          cargo +"$RUST_TOOLCHAIN" test --release --locked 2>&1 | tee "$log"
+          passed_in() {
+            awk -v pat="$1" '/^ +(Running|Doc-tests) /{cur=$0; next} /^test result: ok\./ { if (index(cur, pat)) for (i = 1; i <= NF; i++) if ($i == "passed;") n += $(i-1) } END { print n + 0 }' "$log"
+          }
+          unit=$(passed_in "unittests src/main.rs")
+          msg=$(passed_in "tests/no_raw_msg_send.rs")
+          echo "unit=$unit" >> "$GITHUB_OUTPUT"
+          echo "msg=$msg" >> "$GITHUB_OUTPUT"
+          [ "$unit" -gt 0 ] || { echo "::error::no tests passed in unittests src/main.rs"; exit 1; }
+          [ "$msg" -gt 0 ] || { echo "::error::no tests passed in tests/no_raw_msg_send.rs"; exit 1; }
+
+      - name: Summary
+        if: always()
+        shell: bash
+        env:
+          S_BUILD: ${{ steps.build.conclusion }}
+          S_CLIPPY: ${{ steps.clippy.conclusion }}
+          S_TEST: ${{ steps.test.conclusion }}
+          UNIT: ${{ steps.test.outputs.unit }}
+          MSG: ${{ steps.test.outputs.msg }}
+          RUNS_ON: ${{ runner.environment }}
+        run: |
+          # A step that never ran has no conclusion; one skipped behind a failed step reads `skipped`.
+          st() { case "$1" in ""|skipped) echo "not reached" ;; *) echo "$1" ;; esac; }
+          {
+            echo "### lethe CI (${RUNS_ON})"
+            echo "- build --release: $(st "$S_BUILD")"
+            echo "- clippy disallowed_methods: $(st "$S_CLIPPY")"
+            if [ "$S_TEST" = "success" ]; then
+              echo "- tests: success; unit ${UNIT} passed, tests/no_raw_msg_send.rs ${MSG} passed"
+            else
+              echo "- tests: $(st "$S_TEST")"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
