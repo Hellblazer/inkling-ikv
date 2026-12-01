@@ -143,17 +143,32 @@ INKLING_GGUF=<path>/Inkling-2-Mini-Q4_K_M.gguf cargo +1.95.0 test --release --lo
 
 ## Measurements
 
-Ours, with `Inkling-2-Mini-Q4_K_M.gguf`:
+Ours, with `Inkling-2-Mini-Q4_K_M.gguf` (sha256 `dac3702a…`), lethe `3b2802c` and phlegethon `f9819cb`, on two Macs: an M4 Max with 128 GB and an M5 Pro with 24 GB. Each number comes from 3 runs of `tools/perf-record.sh` (medians for times). The raw logs, the commands and the machine facts are in `perf/results/`.
 
-| Mac, date | Measurement | Result |
-|---|---|---:|
-| M5 Pro 24 GB, 2026-11-28 | Load a document from `.ikv` against reading its text | 369 ms against 3,337 ms (9.0x) |
-| M4 Max 128 GB, 2026-11-28 | `check -n 32 -c 8192`: time to first token with `.ikv` against a dense full prefill | 12.7x faster |
-| M4 Max and M5 Pro, 2026-11-28 | FP16 round trip through `.ikv` | bit-exact |
-| M4 Max, 2026-11-28 | `task-bench --effort 0.1 -n 1024`, 25 tasks: text, `.ikv` K3V2, `.ikv` KV4 | 25/25, 17/25, 19/25 |
-| M5 Pro, 2026-11-28 | Sparse pool, 25 tasks (`iogpu.wired_limit_mb=20480`) | 25/25 |
+The two Macs differ in memory as well as chip, and that changes the numbers. On the 24 GB M5 Pro both `check` and `task-bench` need the GPU memory limit raised (see [GPU memory on 24 GB machines](#gpu-memory-on-24-gb-machines)); the M5 Pro numbers below were taken with `iogpu.wired_limit_mb=20480`. Read the columns as two machines, not as M4 against M5.
 
-The `.ikv` modes answer fewer `task-bench` questions than reading the text (17 and 19 against 25); they trade some accuracy for speed. The M5 Pro runs needed the GPU memory limit raised (see [GPU memory on 24 GB machines](#gpu-memory-on-24-gb-machines)). For the engine's own prefill and decode speed, see phlegethon's README.
+Time to first token on a 5,828-token prompt, `check -n 32 -c 8192`:
+
+| Mode | M4 Max, 128 GB | M5 Pro, 24 GB |
+|---|---:|---:|
+| Read the text (full prefill) | 6,082 ms | 3,663 ms |
+| Load from `.ikv`, FP16 | 517 ms (11.8x) | 386 ms (9.6x) |
+| Load from `.ikv`, K3V2 | 600 ms (10.6x) | 378 ms (9.7x) |
+| FP16 round trip through `.ikv` | bit-exact | bit-exact |
+
+25 graded long-context tasks, `task-bench --effort 0.1 -n 1024 -c 49152 --with-kv4` (the same score in all 3 runs on each Mac):
+
+| Mode | M4 Max, 128 GB | M5 Pro, 24 GB |
+|---|---:|---:|
+| Read the text (FP16) | 24/25 | 24/25 |
+| `.ikv` K3V2 | 20/25 | 17/25 |
+| `.ikv` KV4 | 17/25 | 20/25 |
+| Sparse pool | M5 only | 24/25 |
+| Time to first token on the 46,223-token codebase suite, text against `.ikv` K3V2 | 56.1 s against 0.88 s | 35.2 s against 0.68 s |
+
+The `.ikv` modes answer fewer questions than reading the text: they trade some accuracy for speed. For the engine's own prefill and decode speed, see phlegethon's README.
+
+To measure your own Mac: build lethe with its `../phlegethon` checkout, then run `tools/perf-record.sh -m <path to the GGUF>`.
 
 ### Upstream's measurements
 
