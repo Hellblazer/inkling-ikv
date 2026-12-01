@@ -16,6 +16,8 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 # One release build at a time, whatever the ref: every run uses the same target dir on the host.
 concurrency:
