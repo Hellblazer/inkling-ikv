@@ -28,6 +28,33 @@ cargo +1.95.0 build --release --locked
 
 Upstream's engine, [`Eriskii/erisinky`](https://github.com/Eriskii/erisinky), does not build this crate: the TUI worker and the stitch helpers call waits that return a `Result` (`CmdBufWait::wait_check`, `metal::wait_mode`, `Engine::wait_step_check`, `CmdLog::check_final`, and the `*_checked` calls on `Kv256kPool`), and the dev-dependency turns on the `test-inject` feature. Both come from the `phlegethon` fork. lethe needs `phlegethon` `main` at or after the commit that renamed the crate to `phlegethon`.
 
+## Download a release
+
+Each [release](https://github.com/Hellblazer/lethe/releases) has three files:
+
+| File | What it is |
+|---|---|
+| `lethe` | The binary, for Apple Silicon. CI builds it on a Mac mini from the tagged commit. |
+| `SHA256SUMS` | The sha256 of the binary. |
+| `build-facts.json` | The lethe and phlegethon commits, the Rust toolchain and the build flags. |
+
+The binary needs the same system as a source build: macOS on Apple Silicon with Metal 4.
+
+1. Download the three files into one directory.
+2. Check the hash. The command must print `lethe: OK`.
+   ```sh
+   shasum -a 256 -c SHA256SUMS
+   ```
+3. The binary is not signed with an Apple Developer ID and is not notarized, so macOS blocks it after a browser download. Remove the download flag and make the file executable:
+   ```sh
+   xattr -d com.apple.quarantine lethe
+   chmod +x lethe
+   ```
+4. Get the model. The release does not contain it. lethe works with Inkling 2 Mini GGUF files; the default is LM Studio's `Inkling-2-Mini-Q4_K_M.gguf` (see Usage), and `-m` takes another path.
+5. Run it as in [Usage](#usage), with `./lethe` in place of `./target/release/lethe`.
+
+If launchd or another background job starts `lethe` and the model or the files it reads are on an external disk, give the binary Full Disk Access first (System Settings, Privacy & Security, Full Disk Access). Without it, the first read can wait without an error. macOS records the grant against the binary's path, so a copy in a new place needs its own grant.
+
 ## Usage
 
 ```sh
