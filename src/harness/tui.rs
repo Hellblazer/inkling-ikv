@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Zero-dependency split-pane ANSI TUI (`libc::termios` + `TIOCGWINSZ` + `libc::poll`) and
 //! `--plain` line-based REPL fallback for the `lethe` coding-agent harness.
 //!

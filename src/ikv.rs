@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! `.ikv` Pre-Processed File-to-KV Cartridges & Instant Multi-File Stitching for Inkling 2 Mini.
 //!
 //! Because Inkling 2 Mini has **zero RoPE** on stored K/V vectors (positional structure enters solely

@@ -6,7 +6,7 @@ Source files or document archives are compiled once, offline or while the GPU is
 
 ## Origin
 
-This is a fork of [`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv) by Eris. The design, the `.ikv` format, the harness and the benchmarks are upstream's work; the full write-up is at [eriskii.net/research/inkling-ikv](https://eriskii.net/research/inkling-ikv). The license is unchanged, GPL-3.0-or-later. To follow upstream, add it as a remote (`git remote add upstream https://github.com/Eriskii/inkling-ikv`) and merge by hand; changes made here are not sent back to it.
+This is a fork of [`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv) by Eris. The design, the `.ikv` format, the harness and the benchmarks are upstream's work; the full write-up is at [eriskii.net/research/inkling-ikv](https://eriskii.net/research/inkling-ikv). Copyright (C) 2026 Eris (upstream work). Changes in this fork: Copyright (C) 2026 Hal Hildebrand. Both under GPL-3.0-or-later; see [LICENSE](LICENSE) and [NOTICE](NOTICE). To follow upstream, add it as a remote (`git remote add upstream https://github.com/Eriskii/inkling-ikv`) and merge by hand; changes made here are not sent back to it.
 
 What this fork adds:
 
@@ -125,6 +125,6 @@ These are upstream's, taken on an Apple M5 Pro with 48 GB. They have not been re
 
 ## License
 
-Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`), Copyright (C) 2026 Eris. See [LICENSE](LICENSE) for the full text.
+Copyright (C) 2026 Eris (upstream work). Changes in this fork: Copyright (C) 2026 Hal Hildebrand. Both under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text and [NOTICE](NOTICE) for the notices.
 
 This license covers the source code only; Inkling 2 Mini model weights are not included in this repository and remain under their own terms.

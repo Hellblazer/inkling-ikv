@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Zero-dependency JSON parser, `<tool_call>` extractor, agent system prompt, and CPU-side
 //! workspace tool implementations (`list_files`, `search_files`, `read_file`, `edit_file`,
 //! `write_file`, `delete_file`, `run_command`).

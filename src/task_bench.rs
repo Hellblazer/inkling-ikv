@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! Rigorous 25-Task Long-Context Graded Benchmark Suite (`lethe task-bench`).
 //!
 //! Evaluates real task accuracy, TTFT speedup, compression, and sparse-retrieval fidelity

@@ -1,3 +1,4 @@
+// Modified by Hal Hildebrand, 2026 (GPL-3.0-or-later).
 //! OS-level macOS Seatbelt (`/usr/bin/sandbox-exec`) command sandboxing for the `lethe`
 //! coding-agent harness.
 //!
