@@ -510,7 +510,7 @@ add_m() {
 # check: FP16 round trip, then 3 files stitched from .ikv cartridges against a full prefill, 7 modes, 32 decode steps
 add_m check check check -n 32 -c 8192 -m "$GGUF"
 # task-bench: the 25 long-context tasks in four modes (text, .ikv K3V2, .ikv KV4, sparse pool), as the README table was taken
-add_m task-bench task-bench task-bench --effort 0.1 -n 1024 --with-kv4 --json "@DIR@/task-bench.r@RUN@.json" -m "$GGUF"
+add_m task-bench task-bench task-bench --effort 0.1 -n 1024 -c 49152 --with-kv4 --json "@DIR@/task-bench.r@RUN@.json" -m "$GGUF"
 PROMPT_FILES=()
 SIBLING=$ROOT/../phlegethon
 PINNED_REF=$(sed -n 's/^ *PHLEGETHON_REF: *\([0-9a-f]\{40\}\).*/\1/p' "$ROOT/.github/workflows/release.yml" 2>/dev/null | head -n 1)
