@@ -141,7 +141,21 @@ INKLING_GGUF=<path>/Inkling-2-Mini-Q4_K_M.gguf cargo +1.95.0 test --release --lo
 - [`Hellblazer/phlegethon`](https://github.com/Hellblazer/phlegethon): the Metal engine this tool links against, a fork of `Eriskii/erisinky`.
 - [`Hellblazer/qwen-coprocessor-stack`](https://github.com/Hellblazer/qwen-coprocessor-stack): carries the review and test work for both forks and can serve the engine as an optional local backend. `lethe` is not part of that serving path.
 
-## Upstream's measurements
+## Measurements
+
+Ours, with `Inkling-2-Mini-Q4_K_M.gguf`:
+
+| Mac, date | Measurement | Result |
+|---|---|---:|
+| M5 Pro 24 GB, 2026-11-28 | Load a document from `.ikv` against reading its text | 369 ms against 3,337 ms (9.0x) |
+| M4 Max 128 GB, 2026-11-28 | `check -n 32 -c 8192`: time to first token with `.ikv` against a dense full prefill | 12.7x faster |
+| M4 Max and M5 Pro, 2026-11-28 | FP16 round trip through `.ikv` | bit-exact |
+| M4 Max, 2026-11-28 | `task-bench --effort 0.1 -n 1024`, 25 tasks: text, `.ikv` K3V2, `.ikv` KV4 | 25/25, 17/25, 19/25 |
+| M5 Pro, 2026-11-28 | Sparse pool, 25 tasks (`iogpu.wired_limit_mb=20480`) | 25/25 |
+
+The `.ikv` modes answer fewer `task-bench` questions than reading the text (17 and 19 against 25); they trade some accuracy for speed. The M5 Pro runs needed the GPU memory limit raised (see [GPU memory on 24 GB machines](#gpu-memory-on-24-gb-machines)). For the engine's own prefill and decode speed, see phlegethon's README.
+
+### Upstream's measurements
 
 These are upstream's, taken on an Apple M5 Pro with 48 GB. They have not been repeated here. `benchmarks/` holds the recorded runs, kept as they were, old names included. `DESIGN.md` and `RESEARCH_NOTES.md` are upstream's too, with the repository and binary names updated.
 
